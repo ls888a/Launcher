@@ -22,6 +22,17 @@ if ($LASTEXITCODE -ne 0) { throw "图标工具编译失败" }
 if ($LASTEXITCODE -ne 0) { throw "图标生成失败" }
 
 Write-Host "[2/3] 编译主程序 ..." -ForegroundColor Cyan
+
+# 版本号一致性检查：程序里的 CurrentVersion 和文件属性里的 AssemblyFileVersion 必须对上
+$code = Get-Content -LiteralPath "$src\Launcher.cs" -Raw -Encoding UTF8
+$cur  = [regex]::Match($code, 'CurrentVersion\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"').Groups[1].Value
+$fv   = [regex]::Match($code, 'AssemblyFileVersion\("([0-9]+\.[0-9]+\.[0-9.]+)"\)').Groups[1].Value
+if ($cur -and $fv -and -not $fv.StartsWith("$cur.")) {
+    Write-Host "版本号不一致：CurrentVersion=$cur，AssemblyFileVersion=$fv" -ForegroundColor Red
+    throw "请把 Launcher.cs 里的 CurrentVersion 和 AssemblyFileVersion 改成同一版本再编译"
+}
+if ($cur) { Write-Host "      版本 v$cur" -ForegroundColor DarkGray }
+
 $a2 = @(
     '/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/codepage:65001',
     "/out:$root\Launcher.exe",

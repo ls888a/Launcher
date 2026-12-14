@@ -12,7 +12,20 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Resources;
 using System.Windows.Forms;
+
+// ---- 文件属性（资源管理器「属性 → 详细信息」里显示的那些） ----
+// 版本号要和 Updater.CurrentVersion 保持一致，build.ps1 里会做一次校验
+[assembly: AssemblyTitle("Launcher")]
+[assembly: AssemblyDescription("Launcher")]
+[assembly: AssemblyProduct("Launcher")]
+[assembly: AssemblyCompany("LS Studio")]
+[assembly: AssemblyCopyright("LS Studio Copyright © 2026")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: NeutralResourcesLanguage("zh-CN")]
+[assembly: ComVisible(false)]
 
 namespace ShortcutPanel
 {
@@ -880,8 +893,8 @@ namespace ShortcutPanel
         // light / dark / system
         public string Theme = "system";
 
-        // 打开方式：false = 双击打开（默认），true = 单击打开
-        public bool SingleClick = false;
+        // 打开方式：false = 双击打开，true = 单击打开（默认单击，像快速启动栏）
+        public bool SingleClick = true;
 
         // 启动软件后，面板自动最小化到任务栏
         public bool MinimizeOnLaunch = true;
@@ -1769,7 +1782,7 @@ namespace ShortcutPanel
         public bool Dragging;
 
         // true = 单击打开，false = 双击打开（全局开关）
-        public static bool SingleClickOpen = false;
+        public static bool SingleClickOpen = true;
 
         public void RaiseLaunch()
         {
@@ -2099,7 +2112,7 @@ namespace ShortcutPanel
     internal static class Updater
     {
         // 发版时改这里，并让 GitHub 上的 tag 与它一致（tag 可以带 v 前缀）
-        public const string CurrentVersion = "1.1.0";
+        public const string CurrentVersion = "1.0.1";
 
         // 默认更新仓库，可在 panel.cfg 的 updaterepo= 里改掉，不用重新编译
         public const string DefaultRepo = "ls888a/Launcher";
@@ -4603,15 +4616,6 @@ namespace ShortcutPanel
             AddThemeItem(themeItem, "深色", "dark");
             AddThemeItem(themeItem, "跟随系统", "system");
             cm.Items.Add(themeItem);
-
-            ToolStripMenuItem miAutoUpdate = new ToolStripMenuItem("启动时自动检查更新");
-            miAutoUpdate.Checked = _cfg.AutoUpdate;
-            miAutoUpdate.Click += delegate
-            {
-                _cfg.AutoUpdate = !_cfg.AutoUpdate;
-                try { _cfg.Save(_cfgPath); } catch { }
-            };
-            cm.Items.Add(miAutoUpdate);
 
             cm.Items.Add(new ToolStripSeparator());
             cm.Items.Add("退出", null, delegate { Close(); });
