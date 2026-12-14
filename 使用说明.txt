@@ -114,6 +114,34 @@
   不需要安装 Visual Studio 或 .NET SDK。
   源码：src\Launcher.cs
 
-九、安全说明
-  本程序只做两件事：读取 Apps 文件夹的图标、调用系统 Shell 打开文件。
-  不联网、不上传、不修改系统设置。
+九、联网更新（新增）
+  程序内置版本号，当前是 v1.1.0。有两种触发方式：
+    · 自动：启动后 6 秒在后台静默查一次，有新版才提示，没新版不打扰
+            （可以在「更多 → 启动时自动检查更新」里关掉）
+    · 手动：三个点「更多」→「检查更新（当前 v1.1.0）」
+  发现有新版时，会问你要不要更新；点是就自动完成全过程：
+    下载新 exe → 面板自动关闭 → 覆盖旧文件 → 自动重新打开
+  更新包来自仓库的 Release：程序读 latest 的 tag 当版本号，
+  下载里面第一个 .exe 附件。仓库地址可以在 panel.cfg 里改，不用重编译：
+    updaterepo=ls888a/Launcher      仓库（owner/repo）
+    updatesource=github             更新源：github 或 gitee
+    autoupdate=1                    启动时自动检查（0 = 关）
+    updateapi=                      自定义接口，可空，支持 {repo} 占位
+  排查用命令行（会弹一个结果框，告诉你到底哪里没通）：
+    Launcher.exe --checkupdate          只查、只显示
+    Launcher.exe --checkupdate --apply  查到了就直接下载并替换
+
+  发新版的三步（重要）：
+    1. 改 src\Launcher.cs 顶部的 Updater.CurrentVersion（如 1.1.1），重新编译
+    2. 在仓库里发一个 Release，Tag 写成 v1.1.1（必须比用户手上的版本大）
+    3. 把新编译的 Launcher.exe 作为这个 Release 的附件传上去
+  注意：Release 必须在"公开"仓库里，客户端是匿名请求；
+  仓库设为 Private 时 GitHub 一律返回 404，更新会查不到（程序会明确提示）。
+  如果不想公开源码，可以单独建一个公开的空仓库（比如 Launcher-updates），
+  只往里面发 Release，然后把 updaterepo 指过去，源码仓库保持私有。
+
+十、安全说明
+  本程序平时不联网、不上传任何数据。唯一的外网请求是「检查更新」：
+  去上面那个仓库的 Release 接口读版本号和下载地址（不发送任何本机信息）。
+  关掉「启动时自动检查更新」后，就完全不会联网。
+  更新只在你点"是"之后才下载和替换，替换的文件就是该 Release 的附件。

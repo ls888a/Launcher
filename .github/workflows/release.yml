@@ -1,0 +1,46 @@
+name: Build and Release
+
+# 打 tag（例如 v1.1.1）推到 GitHub 时自动触发：
+# 用 Windows 自带的 csc 编译，然后把 Launcher.exe 挂到这个 tag 的发行版上
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: 取代码
+        uses: actions/checkout@v4
+
+      - name: 校验 tag 与源码版本是否一致
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $m = Select-String -Path 'src/Launcher.cs' -Pattern 'CurrentVersion\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"'
+          if (-not $m) { Write-Error "在 src/Launcher.cs 里找不到 Updater.CurrentVersion"; exit 1 }
+          $ver = $m.Matches[0].Groups[1].Value
+          Write-Host "tag=$tag 源码版本=v$ver"
+          if ("v$ver" -ne $tag) {
+            Write-Error "tag（$tag）和源码里的 CurrentVersion（v$ver）对不上。请先把 CurrentVersion 改成 $tag 再打 tag。"
+            exit 1
+          }
+
+      - name: 编译
+        shell: pwsh
+        run: ./src/build.ps1
+
+      - name: 发布发行版
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          files: |
+            Launcher.exe
+            使用说明.txt
+          generate_release_notes: true
+          draft: false
+          prerelease: false

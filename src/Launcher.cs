@@ -7,9 +7,11 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 namespace ShortcutPanel
@@ -884,6 +886,18 @@ namespace ShortcutPanel
         // 启动软件后，面板自动最小化到任务栏
         public bool MinimizeOnLaunch = true;
 
+        // ---------- 联网更新 ----------
+        // 启动时静默检查一次新版本
+        public bool AutoUpdate = true;
+        // GitHub 仓库 owner/repo，从 releases/latest 取版本和 exe
+        public string UpdateRepo = Updater.DefaultRepo;
+        // 更新源：github / gitee（国内直连更稳）
+        public string UpdateSource = "github";
+        // 自定义更新接口（可留空）。支持 {repo} 占位，用来接自建更新服务或内网测试
+        public string UpdateApi = "";
+        // 用户点过"以后再说"的版本，静默检查时不再提示
+        public string SkipUpdate = "";
+
         public static readonly string[] DefaultGroups = { "聊天", "通讯", "编程", "网络", "影音", "工具", "其他" };
 
         public void EnsureGroups()
@@ -958,6 +972,29 @@ namespace ShortcutPanel
                     {
                         c.MinimizeOnLaunch = line.Substring(10).Trim() != "0";
                     }
+                    else if (line.StartsWith("autoupdate="))
+                    {
+                        c.AutoUpdate = line.Substring(11).Trim() != "0";
+                    }
+                    else if (line.StartsWith("updaterepo="))
+                    {
+                        string v = line.Substring(11).Trim();
+                        if (v.Length > 0) c.UpdateRepo = v;
+                    }
+                    else if (line.StartsWith("updatesource="))
+                    {
+                        string v = line.Substring(13).Trim().ToLowerInvariant();
+                        if (v == "github" || v == "gitee") c.UpdateSource = v;
+                    }
+                    else if (line.StartsWith("updateapi="))
+                    {
+                        string v = line.Substring(10).Trim();
+                        if (v.Length > 0) c.UpdateApi = v;
+                    }
+                    else if (line.StartsWith("skipupdate="))
+                    {
+                        c.SkipUpdate = line.Substring(11).Trim();
+                    }
                     else if (line.StartsWith("sort="))
                     {
                         string v = line.Substring(5).Trim().ToLowerInvariant();
@@ -1014,6 +1051,11 @@ namespace ShortcutPanel
             lines.Add("grouped=" + (Grouped ? "1" : "0"));
             lines.Add("open=" + (SingleClick ? "single" : "double"));
             lines.Add("minlaunch=" + (MinimizeOnLaunch ? "1" : "0"));
+            lines.Add("autoupdate=" + (AutoUpdate ? "1" : "0"));
+            lines.Add("updaterepo=" + UpdateRepo);
+            lines.Add("updatesource=" + UpdateSource);
+            if (UpdateApi != null && UpdateApi.Length > 0) lines.Add("updateapi=" + UpdateApi);
+            if (SkipUpdate != null && SkipUpdate.Length > 0) lines.Add("skipupdate=" + SkipUpdate);
             lines.Add("startpos=" + StartPos);
             lines.Add("theme=" + Theme);
             lines.Add("sort=" + Sort);
@@ -2051,6 +2093,341 @@ namespace ShortcutPanel
     }
 
     // ======================= 输入对话框 =======================
+    // ======================= 联网更新 =======================
+    // 版本号从 GitHub 的 releases/latest 里取 tag_name（例如 v1.1.0），
+    // 包里必须有一个 .exe 附件，程序会下载它、替换自己、然后重启。
+    internal static class Updater
+    {
+        // 发版时改这里，并让 GitHub 上的 tag 与它一致（tag 可以带 v 前缀）
+        public const string CurrentVersion = "1.1.0";
+
+        // 默认更新仓库，可在 panel.cfg 的 updaterepo= 里改掉，不用重新编译
+        public const string DefaultRepo = "ls888a/Launcher";
+
+        internal class UpdateInfo
+        {
+            public bool Ok;
+            public string Error = "";
+            public string Version = "";
+            public string Title = "";
+            public string Notes = "";
+            public string Url = "";
+        }
+
+        static Updater()
+        {
+            // GitHub 只接受 TLS 1.2 以上，而 .NET Framework 4.0 默认还是 SSL3 / TLS1.0
+            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)768; }
+            catch { }
+            ServicePointManager.DefaultConnectionLimit = 4;
+        }
+
+        public static string Normalize(string v)
+        {
+            if (v == null) return "";
+            v = v.Trim();
+            if (v.Length > 0 && (v[0] == 'v' || v[0] == 'V')) v = v.Substring(1);
+            StringBuilder sb = new StringBuilder();
+            foreach (char c in v)
+            {
+                if ((c >= '0' && c <= '9') || c == '.') sb.Append(c);
+                else break;
+            }
+            return sb.ToString().TrimEnd('.');
+        }
+
+        public static int CompareVersion(string a, string b)
+        {
+            string[] x = Normalize(a).Split('.');
+            string[] y = Normalize(b).Split('.');
+            int n = Math.Max(x.Length, y.Length);
+            for (int i = 0; i < n; i++)
+            {
+                int xi = 0, yi = 0;
+                if (i < x.Length) int.TryParse(x[i], out xi);
+                if (i < y.Length) int.TryParse(y[i], out yi);
+                if (xi != yi) return xi < yi ? -1 : 1;
+            }
+            return 0;
+        }
+
+        private static string Pick(string json, string key)
+        {
+            Match m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+            if (!m.Success) return "";
+            string s = m.Groups[1].Value;
+            s = s.Replace("\\r\\n", "\n").Replace("\\n", "\n").Replace("\\r", "").Replace("\\t", "  ");
+            s = s.Replace("\\\"", "\"").Replace("\\\\", "\\").Replace("\\/", "/");
+            return s;
+        }
+
+        // 同步请求，调用方负责放到后台线程
+        public static UpdateInfo Check(string repo, string source, string apiOverride)
+        {
+            UpdateInfo info = new UpdateInfo();
+            if (repo == null || repo.Trim().Length == 0)
+            {
+                info.Error = "还没有配置更新仓库。";
+                return info;
+            }
+            repo = repo.Trim().Trim('/');
+            bool gitee = string.Equals((source ?? "github").Trim(), "gitee", StringComparison.OrdinalIgnoreCase);
+            string api;
+            if (apiOverride != null && apiOverride.Trim().Length > 0)
+                api = apiOverride.Trim().Replace("{repo}", repo);
+            else
+                api = gitee
+                    ? "https://gitee.com/api/v5/repos/" + repo + "/releases/latest"
+                    : "https://api.github.com/repos/" + repo + "/releases/latest";
+            string siteName = gitee ? "Gitee" : "GitHub";
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(api);
+                req.UserAgent = "Launcher-Updater/" + CurrentVersion;
+                req.Accept = "application/vnd.github+json";
+                req.Timeout = 12000;
+                req.ReadWriteTimeout = 12000;
+                req.AutomaticDecompression = DecompressionMethods.GZip;
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream s = resp.GetResponseStream())
+                using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
+                {
+                    string json = sr.ReadToEnd();
+                    info.Version = Normalize(Pick(json, "tag_name"));
+                    info.Title = Pick(json, "name");
+                    info.Notes = Pick(json, "body");
+
+                    Match m = Regex.Match(json, "\"browser_download_url\"\\s*:\\s*\"([^\"]+?\\.exe)\"");
+                    if (m.Success) info.Url = m.Groups[1].Value.Replace("\\/", "/");
+
+                    if (info.Version.Length == 0)
+                    {
+                        info.Error = "最新发布里读不到版本号（tag 名不能为空，建议写成 v1.1.0 这种格式）。";
+                        return info;
+                    }
+                    if (info.Url.Length == 0)
+                    {
+                        info.Error = "v" + info.Version + " 这个发布没有附带 .exe 文件。\r\n发版时请把 Launcher.exe 作为附件传上去。";
+                        return info;
+                    }
+                    info.Ok = true;
+                    return info;
+                }
+            }
+            catch (WebException we)
+            {
+                HttpWebResponse r = we.Response as HttpWebResponse;
+                if (r != null && (int)r.StatusCode == 404)
+                {
+                    // 再确认一次仓库本身能不能读：能读说明是"没发过 Release"，读不到才是私有/不存在
+                    bool repoOk = apiOverride != null && apiOverride.Trim().Length > 0
+                                  ? false
+                                  : RepoReadable(repo, gitee);
+                    if (repoOk)
+                    {
+                        info.Error = "仓库可以访问，但还没有发布过发行版（Release）。\r\n\r\n" +
+                                     "发一个就行：仓库右侧「创建发行版」→\r\n" +
+                                     "  标签填 v" + CurrentVersion + "（新建标签）→\r\n" +
+                                     "  把 Launcher.exe 拖到「附加二进制文件」→ 发布发行版\r\n\r\n" +
+                                     "仓库：" + repo;
+                    }
+                    else
+                    {
+                        info.Error = "找不到发布信息（404）。\r\n\r\n" +
+                                     "常见原因：\r\n" +
+                                     "· 仓库是私有的 —— " + siteName + " 对未登录请求一律返回 404\r\n" +
+                                     "· 仓库名写错了\r\n" +
+                                     "· 还没有发布过 Release\r\n\r\n" +
+                                     "来源：" + siteName + "  仓库：" + repo;
+                    }
+                }
+                else if (r != null)
+                {
+                    info.Error = "服务器返回 " + (int)r.StatusCode + " " + r.StatusDescription;
+                }
+                else
+                {
+                    info.Error = "网络不通或超时：\r\n" + we.Message;
+                }
+                return info;
+            }
+            catch (Exception ex)
+            {
+                info.Error = "检查更新出错：\r\n" + ex.Message;
+                return info;
+            }
+        }
+
+        // 仓库本身是否公开可读（用来区分"私有"和"还没发版"）
+        private static bool RepoReadable(string repo, bool gitee)
+        {
+            string url = gitee
+                ? "https://gitee.com/api/v5/repos/" + repo
+                : "https://api.github.com/repos/" + repo;
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.UserAgent = "Launcher-Updater/" + CurrentVersion;
+                req.Timeout = 8000;
+                req.ReadWriteTimeout = 8000;
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    return (int)resp.StatusCode == 200;
+                }
+            }
+            catch { return false; }
+        }
+
+        // 同步下载到 dest，progress(已下载, 总长度)
+        public static bool Download(string url, string dest, Action<long, long> progress, out string err)
+        {
+            err = "";
+            try
+            {
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.UserAgent = "Launcher-Updater/" + CurrentVersion;
+                req.Timeout = 20000;
+                req.ReadWriteTimeout = 30000;
+                req.AutomaticDecompression = DecompressionMethods.GZip;
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (Stream net = resp.GetResponseStream())
+                using (FileStream fs = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    long total = resp.ContentLength;
+                    byte[] buf = new byte[64 * 1024];
+                    long done = 0;
+                    int n;
+                    while ((n = net.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        fs.Write(buf, 0, n);
+                        done += n;
+                        if (progress != null) progress(done, total);
+                    }
+                    fs.Flush();
+                    if (done < 10000)
+                    {
+                        err = "下载回来的文件太小（" + done + " 字节），可能不是有效的程序。";
+                        return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                return false;
+            }
+        }
+
+        // 写一个替换脚本并启动它：脚本等本进程退出后覆盖 exe，再拉起新版本
+        public static bool LaunchInstaller(string newExe, string self, out string err)
+        {
+            err = "";
+            string selfName = Path.GetFileName(self);
+            string bat = Path.Combine(Path.GetDirectoryName(newExe), "apply_update.cmd");
+
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("@echo off");
+            sb.AppendLine("chcp 936 >nul 2>nul");
+            sb.AppendLine(":wait");
+            sb.AppendLine("tasklist /fi \"imagename eq " + selfName + "\" 2>nul | find /i \"" + selfName + "\" >nul");
+            sb.AppendLine("if not errorlevel 1 (");
+            sb.AppendLine("  ping -n 2 127.0.0.1 >nul");
+            sb.AppendLine("  goto wait");
+            sb.AppendLine(")");
+            sb.AppendLine("copy /y \"" + newExe + "\" \"" + self + "\" >nul");
+            sb.AppendLine("if errorlevel 1 (");
+            sb.AppendLine("  echo Update failed: cannot write to " + self);
+            sb.AppendLine("  pause");
+            sb.AppendLine("  exit /b 1");
+            sb.AppendLine(")");
+            sb.AppendLine("start \"\" \"" + self + "\"");
+            sb.AppendLine("del \"%~f0\"");
+
+            try
+            {
+                // 用系统 ANSI 写，cmd 按本地代码页读，中文路径不会乱码
+                File.WriteAllText(bat, sb.ToString(), Encoding.Default);
+                ProcessStartInfo psi = new ProcessStartInfo("cmd.exe", "/c \"" + bat + "\"");
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                psi.UseShellExecute = false;
+                Process.Start(psi);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                err = ex.Message;
+                return false;
+            }
+        }
+    }
+
+    // 下载进度窗：跟着主题色，不抢焦点
+    internal class UpdateProgressForm : Form
+    {
+        private ProgressBar _bar;
+        private Label _label;
+        private float _scale;
+
+        public UpdateProgressForm(string title, string text, float scale)
+        {
+            _scale = scale;
+            Text = title;
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            ShowInTaskbar = false;
+            ControlBox = false;
+            BackColor = Theme.Bg;
+            Font = new Font("Microsoft YaHei UI", 9f);
+            ClientSize = new Size(S(400), S(132));
+
+            _label = new Label();
+            _label.Text = text;
+            _label.ForeColor = Theme.Text;
+            _label.SetBounds(S(18), S(18), ClientSize.Width - S(36), S(24));
+            Controls.Add(_label);
+
+            _bar = new ProgressBar();
+            _bar.Minimum = 0;
+            _bar.Maximum = 100;
+            _bar.Value = 0;
+            _bar.SetBounds(S(18), S(52), ClientSize.Width - S(36), S(18));
+            Controls.Add(_bar);
+
+            Label hint = new Label();
+            hint.Text = "下载完成后会自动关闭面板、替换程序并重新打开";
+            hint.ForeColor = Theme.SubText;
+            hint.SetBounds(S(18), S(82), ClientSize.Width - S(36), S(22));
+            Controls.Add(hint);
+        }
+
+        private int S(int v) { return (int)(v * _scale); }
+
+        public void SetProgress(long done, long total)
+        {
+            if (IsDisposed) return;
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action<long, long>(SetProgress), done, total); }
+                catch { }
+                return;
+            }
+            int pct = 0;
+            if (total > 0) pct = (int)(done * 100 / total);
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            _bar.Value = pct;
+            string size = (done / 1024) + " KB";
+            if (total > 0) size += " / " + (total / 1024) + " KB";
+            _label.Text = "正在下载新版本…  " + pct + "%   " + size;
+        }
+    }
+
     internal class PromptDialog : Form
     {
         private TextBox _box;
@@ -2261,7 +2638,7 @@ namespace ShortcutPanel
         private IconButton _btnMore;
         private ToolTip _tip;
 
-        private Timer _debounce;
+        private System.Windows.Forms.Timer _debounce;
         private FileSystemWatcher _watcher;
         private bool _suppressSearch;
 
@@ -2269,6 +2646,7 @@ namespace ShortcutPanel
         private Point _rzStartCursor;
         private Rectangle _rzStartBounds;
         private bool _closingForRestart;
+        private bool _updateChecking;
 
         private IconTile _dragTile;
         private IconTile _lastLaunchTile;
@@ -3104,6 +3482,20 @@ namespace ShortcutPanel
         private void StartBackgroundWork()
         {
             System.Threading.ThreadPool.QueueUserWorkItem(delegate { CheckBrokenWorker(); });
+
+            // 启动 6 秒后再去问 GitHub，先把界面让给用户
+            if (_cfg.AutoUpdate)
+            {
+                System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
+                t.Interval = 6000;
+                t.Tick += delegate
+                {
+                    t.Stop();
+                    t.Dispose();
+                    CheckForUpdate(true);
+                };
+                t.Start();
+            }
         }
 
         // 复用同一个 WScript.Shell，逐个确认快捷方式的目标还在不在
@@ -4001,12 +4393,156 @@ namespace ShortcutPanel
             Rebuild();
         }
 
+        // ---------- 联网更新 ----------
+        // silent = 启动时自动检查，失败不弹窗、不打断
+        private void CheckForUpdate(bool silent)
+        {
+            if (_updateChecking) return;
+            _updateChecking = true;
+            string repo = _cfg.UpdateRepo;
+            string source = _cfg.UpdateSource;
+            string api = _cfg.UpdateApi;
+
+            System.Threading.Thread th = new System.Threading.Thread(delegate()
+            {
+                Updater.UpdateInfo info = Updater.Check(repo, source, api);
+                try
+                {
+                    BeginInvoke(new Action(delegate()
+                    {
+                        _updateChecking = false;
+                        OnUpdateChecked(info, silent);
+                    }));
+                }
+                catch { _updateChecking = false; }
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        private void OnUpdateChecked(Updater.UpdateInfo info, bool silent)
+        {
+            if (!info.Ok)
+            {
+                if (!silent)
+                    MessageBox.Show(this, info.Error, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            int cmp = Updater.CompareVersion(info.Version, Updater.CurrentVersion);
+            if (cmp <= 0)
+            {
+                if (!silent)
+                    MessageBox.Show(this, cmp == 0
+                        ? "已经是最新版本（v" + Updater.CurrentVersion + "）。"
+                        : "线上版本（v" + info.Version + "）比本地旧，不需要更新。",
+                        "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
+            // 自动检查时，用户说过"以后再说"的版本就安静跳过
+            if (silent && string.Equals(Updater.Normalize(_cfg.SkipUpdate), info.Version,
+                                        StringComparison.OrdinalIgnoreCase))
+                return;
+
+            string msg = "发现新版本 v" + info.Version + "（当前 v" + Updater.CurrentVersion + "）";
+            if (info.Title.Length > 0 && !string.Equals(Updater.Normalize(info.Title), info.Version, StringComparison.OrdinalIgnoreCase))
+                msg += "\r\n" + info.Title;
+
+            string notes = (info.Notes ?? "").Trim();
+            if (notes.Length > 0)
+            {
+                if (notes.Length > 700) notes = notes.Substring(0, 700) + "…";
+                msg += "\r\n\r\n更新说明：\r\n" + notes;
+            }
+            msg += "\r\n\r\n现在下载并更新吗？更新时面板会关一下，装好后自动重新打开。";
+
+            DialogResult dr = MessageBox.Show(this, msg, "发现新版本", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+            if (dr == DialogResult.Cancel)
+            {
+                return;
+            }
+            if (dr == DialogResult.No)
+            {
+                _cfg.SkipUpdate = info.Version;
+                try { _cfg.Save(_cfgPath); } catch { }
+                return;
+            }
+            StartUpdate(info);
+        }
+
+        private void StartUpdate(Updater.UpdateInfo info)
+        {
+            string dir = Path.Combine(Path.GetTempPath(), "LauncherUpdate");
+            string newExe = Path.Combine(dir, Path.GetFileName(Application.ExecutablePath));
+            try
+            {
+                if (Directory.Exists(dir)) Directory.Delete(dir, true);
+                Directory.CreateDirectory(dir);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, "无法准备临时目录：\r\n" + ex.Message, "更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            UpdateProgressForm pf = new UpdateProgressForm("更新到 v" + info.Version, "正在下载新版本…", _scale);
+            pf.Show(this);
+            pf.SetProgress(0, 0);
+
+            string url = info.Url;
+            System.Threading.Thread th = new System.Threading.Thread(delegate()
+            {
+                string err = "";
+                bool ok = Updater.Download(url, newExe, delegate(long done, long total)
+                {
+                    if (pf != null && !pf.IsDisposed) pf.SetProgress(done, total);
+                }, out err);
+
+                try
+                {
+                    BeginInvoke(new Action(delegate()
+                    {
+                        try { pf.Close(); pf.Dispose(); } catch { }
+                        if (!ok)
+                        {
+                            MessageBox.Show(this, "下载失败：\r\n" + err +
+                                "\r\n\r\n也可以自己到 GitHub 下载最新版覆盖。", "更新",
+                                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            return;
+                        }
+                        ApplyUpdateAndRestart(newExe);
+                    }));
+                }
+                catch { }
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        // 自己替换自己：exe 在运行中无法覆盖，交给一个批处理等进程退出后再拷
+        private void ApplyUpdateAndRestart(string newExe)
+        {
+            string err;
+            if (!Updater.LaunchInstaller(newExe, Application.ExecutablePath, out err))
+            {
+                MessageBox.Show(this, "自动更新启动失败：\r\n" + err +
+                    "\r\n\r\n请手动把下载的文件覆盖到：\r\n" + Application.ExecutablePath, "更新",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            _closingForRestart = true;
+            Close();
+        }
+
         private void ShowMoreMenu()
         {
             ContextMenuStrip cm = NewMenu();
 
             cm.Items.Add("刷新面板", null, delegate { Rebuild(); });
             cm.Items.Add("打开快捷方式文件夹", null, delegate { OpenFolder(); });
+            cm.Items.Add("检查更新（当前 v" + Updater.CurrentVersion + "）", null, delegate { CheckForUpdate(false); });
             cm.Items.Add(new ToolStripSeparator());
 
             ToolStripMenuItem sortItem = new ToolStripMenuItem("排序方式");
@@ -4067,6 +4603,15 @@ namespace ShortcutPanel
             AddThemeItem(themeItem, "深色", "dark");
             AddThemeItem(themeItem, "跟随系统", "system");
             cm.Items.Add(themeItem);
+
+            ToolStripMenuItem miAutoUpdate = new ToolStripMenuItem("启动时自动检查更新");
+            miAutoUpdate.Checked = _cfg.AutoUpdate;
+            miAutoUpdate.Click += delegate
+            {
+                _cfg.AutoUpdate = !_cfg.AutoUpdate;
+                try { _cfg.Save(_cfgPath); } catch { }
+            };
+            cm.Items.Add(miAutoUpdate);
 
             cm.Items.Add(new ToolStripSeparator());
             cm.Items.Add("退出", null, delegate { Close(); });
@@ -4386,7 +4931,81 @@ namespace ShortcutPanel
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+
+            // 命令行入口：Launcher.exe --checkupdate 直接查一次并弹结果，
+            // 用来排查"为什么没提示更新"
+            string[] argv = Environment.GetCommandLineArgs();
+            if (argv.Length > 1 && string.Equals(argv[1], "--checkupdate", StringComparison.OrdinalIgnoreCase))
+            {
+                RunCheckUpdateCommand();
+                return;
+            }
+
             Application.Run(new MainForm());
+        }
+
+        private static void RunCheckUpdateCommand()
+        {
+            string repo = Updater.DefaultRepo;
+            string source = "github";
+            string api = "";
+            try
+            {
+                string dir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+                Config pre = Config.Load(Path.Combine(dir, "panel.cfg"));
+                if (pre.UpdateRepo != null && pre.UpdateRepo.Trim().Length > 0) repo = pre.UpdateRepo.Trim();
+                if (pre.UpdateSource != null && pre.UpdateSource.Trim().Length > 0) source = pre.UpdateSource.Trim();
+                if (pre.UpdateApi != null) api = pre.UpdateApi.Trim();
+            }
+            catch { }
+
+            // 加 --apply 就直接下载并替换，不弹确认（也方便自动化）
+            bool apply = false;
+            string[] argv = Environment.GetCommandLineArgs();
+            for (int i = 1; i < argv.Length; i++)
+                if (string.Equals(argv[i], "--apply", StringComparison.OrdinalIgnoreCase)) apply = true;
+
+            Updater.UpdateInfo info = Updater.Check(repo, source, api);
+            string msg;
+            if (!info.Ok)
+            {
+                msg = "检查更新失败。\r\n\r\n" + info.Error;
+            }
+            else
+            {
+                int cmp = Updater.CompareVersion(info.Version, Updater.CurrentVersion);
+                msg = "当前版本：v" + Updater.CurrentVersion + "\r\n" +
+                      "线上版本：v" + info.Version + "\r\n\r\n" +
+                      (cmp > 0 ? "发现新版本，可以更新。" :
+                       (cmp == 0 ? "已经是最新版本。" : "本地版本比线上更新。")) +
+                      "\r\n\r\n下载地址：\r\n" + info.Url;
+
+                if (apply && cmp > 0)
+                {
+                    string dir2 = Path.Combine(Path.GetTempPath(), "LauncherUpdate");
+                    try
+                    {
+                        if (Directory.Exists(dir2)) Directory.Delete(dir2, true);
+                        Directory.CreateDirectory(dir2);
+                    }
+                    catch { }
+                    string newExe = Path.Combine(dir2, Path.GetFileName(Application.ExecutablePath));
+                    string derr;
+                    if (!Updater.Download(info.Url, newExe, null, out derr))
+                    {
+                        MessageBox.Show("下载失败：\r\n" + derr, "更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    string ierr;
+                    if (!Updater.LaunchInstaller(newExe, Application.ExecutablePath, out ierr))
+                    {
+                        MessageBox.Show("替换失败：\r\n" + ierr, "更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    Environment.Exit(0);
+                }
+            }
+            MessageBox.Show(msg, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
         // 跟随系统：读注册表 AppsUseLightTheme（0 = 深色）
