@@ -22,8 +22,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Launcher")]
 [assembly: AssemblyCompany("LS Studio")]
 [assembly: AssemblyCopyright("LS Studio Copyright © 2026")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
-[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
 [assembly: NeutralResourcesLanguage("zh-CN")]
 [assembly: ComVisible(false)]
 
@@ -230,7 +230,44 @@ namespace ShortcutPanel
         {
             string png = FindUwpLogo(lnkPath);
             if (png == null) return null;
+            return LoadPng(png, px);
+        }
 
+        // AppsFolder 枚举出来的条目没有 .lnk，只能按 AUMID 里的包名去找 logo
+        public static Bitmap GetUwpIcon(string aumid, int px)
+        {
+            if (string.IsNullOrEmpty(aumid)) return null;
+
+            string pfn = aumid;
+            int bang = pfn.IndexOf('!');
+            if (bang > 0) pfn = pfn.Substring(0, bang);
+
+            try
+            {
+                string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
+                if (!Directory.Exists(root)) return null;
+
+                string pick = null;
+                string[] all = RegistryPackages();
+                for (int i = 0; i < all.Length; i++)
+                {
+                    if (!all[i].StartsWith(pfn + "_", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (pick == null || string.Compare(all[i], pick, StringComparison.OrdinalIgnoreCase) > 0) pick = all[i];
+                }
+                if (pick == null) return null;
+
+                string dir = Path.Combine(root, pick);
+                if (!Directory.Exists(dir)) return null;
+
+                string png = PickUwpPng(dir);
+                if (png == null) return null;
+                return LoadPng(png, px);
+            }
+            catch { return null; }
+        }
+
+        private static Bitmap LoadPng(string png, int px)
+        {
             Bitmap src = null;
             try
             {
@@ -866,6 +903,10 @@ namespace ShortcutPanel
         public string DisplayName;
         public string Group;
         public bool Broken;
+        // 来自系统开始菜单，只读（不能改名、归类、删除、拖拽）
+        public bool SystemApp;
+        // 商店应用（UWP）的 AppUserModelID，非空表示这条要用 shell:AppsFolder 启动
+        public string Aumid;
     }
 
     internal class Config
@@ -885,6 +926,15 @@ namespace ShortcutPanel
         public List<string> Groups = new List<string>();
         public Dictionary<string, string> ItemGroup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> Collapsed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 系统页面（开始菜单）的分类，单独存，不和自定义面板的 key 混在一起
+        public Dictionary<string, string> SysGroup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        // 系统页面视图：letter = 按首字母（像开始菜单的全部列表），group = 按分类
+        public string SysView = "list";
+
+        // 自定义面板（我的）视图，默认还是按分类
+        public string MyView = "group";
 
         // ---------- 启动位置 ----------
         // remember / topleft / bottomleft / topright / bottomright / center
@@ -1031,6 +1081,21 @@ namespace ShortcutPanel
                         string[] a = line.Split('|');
                         if (a.Length >= 3 && a[1].Length > 0 && a[2].Length > 0) c.ItemGroup[a[1]] = a[2];
                     }
+                    else if (line.StartsWith("sysgroup|"))
+                    {
+                        string[] a = line.Split('|');
+                        if (a.Length >= 3 && a[1].Length > 0 && a[2].Length > 0) c.SysGroup[a[1]] = a[2];
+                    }
+                    else if (line.StartsWith("sysview="))
+                    {
+                        string v = line.Substring(8).Trim().ToLowerInvariant();
+                        if (v == "letter" || v == "group" || v == "grid" || v == "list") c.SysView = v;
+                    }
+                    else if (line.StartsWith("myview="))
+                    {
+                        string v = line.Substring(7).Trim().ToLowerInvariant();
+                        if (v == "letter" || v == "group" || v == "grid" || v == "list") c.MyView = v;
+                    }
                     else if (line.StartsWith("name|"))
                     {
                         int eq = line.IndexOf('=');
@@ -1078,6 +1143,10 @@ namespace ShortcutPanel
                 lines.Add("collapsed|" + g);
             foreach (KeyValuePair<string, string> kv in ItemGroup)
                 lines.Add("group|" + kv.Key + "|" + kv.Value);
+            foreach (KeyValuePair<string, string> kv in SysGroup)
+                lines.Add("sysgroup|" + kv.Key + "|" + kv.Value);
+            lines.Add("sysview=" + SysView);
+            lines.Add("myview=" + MyView);
             foreach (KeyValuePair<string, string> kv in Names)
                 lines.Add("name|" + kv.Key + "=" + kv.Value);
             foreach (string h in Hidden)
@@ -1218,6 +1287,64 @@ namespace ShortcutPanel
         }
     }
 
+    // ======================= 首字母（系统页的字母视图用它分组） =======================
+    internal static class LetterIndex
+    {
+        // GBK 双字节码里各拼音首字母的起始码位，GB2312 汉字表的分区边界
+        private static readonly int[] Bound = {
+            0xB0A1, 0xB0C5, 0xB2C1, 0xB4EE, 0xB6EA, 0xB7A2, 0xB8C1, 0xB9FE,
+            0xBBF7, 0xBFA6, 0xC0AC, 0xC2E8, 0xC4C3, 0xC5B6, 0xC5BE, 0xC6DA,
+            0xC8BB, 0xC8F6, 0xCBFA, 0xCDDA, 0xCEF4, 0xD1B9, 0xD4D1
+        };
+        private static readonly char[] Letter = {
+            'A','B','C','D','E','F','G','H','J','K','L','M','N','O','P','Q','R','S','T','W','X','Y','Z'
+        };
+        private const int Tail = 0xD7FA;
+
+        private static Encoding _gbk;
+        private static Encoding Gbk
+        {
+            get
+            {
+                if (_gbk == null)
+                {
+                    try { _gbk = Encoding.GetEncoding(936); }
+                    catch { _gbk = Encoding.Default; }
+                }
+                return _gbk;
+            }
+        }
+
+        public static char Of(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return '#';
+            string s = text.Trim();
+            if (s.Length == 0) return '#';
+
+            char c = s[0];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) return char.ToUpperInvariant(c);
+            if (c < 0x4E00 || c > 0x9FFF) return '#';
+
+            try
+            {
+                byte[] b = Gbk.GetBytes(s.Substring(0, 1));
+                if (b.Length < 2) return '#';
+                int code = (b[0] << 8) + b[1];
+                if (code < Bound[0] || code > Tail) return '#';
+                for (int i = Bound.Length - 1; i >= 0; i--)
+                    if (code >= Bound[i]) return Letter[i];
+            }
+            catch { }
+            return '#';
+        }
+
+        // A→Z 顺序，数字和其它排在最后
+        public static int Rank(char c)
+        {
+            return c == '#' ? 999 : (int)c;
+        }
+    }
+
     // ======================= 应用图标 =======================
     internal static class AppIcon
     {
@@ -1252,7 +1379,7 @@ namespace ShortcutPanel
     }
 
     // ======================= 图标按钮 =======================
-    internal enum IconKind { Refresh, Folder, More }
+    internal enum IconKind { Refresh, Folder, More, Search }
 
     internal class IconButton : Control
     {
@@ -1333,6 +1460,18 @@ namespace ShortcutPanel
                     }
                 }
             }
+            else if (Kind == IconKind.Search)
+            {
+                using (Pen pen = new Pen(c, 1.5f * _scale))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    float rr = 5.2f * _scale;
+                    float ox = cx - 1f * _scale, oy = cy - 1f * _scale;
+                    g.DrawEllipse(pen, ox - rr, oy - rr, rr * 2, rr * 2);
+                    g.DrawLine(pen, ox + rr * 0.70f, oy + rr * 0.70f, ox + rr * 1.75f, oy + rr * 1.75f);
+                }
+            }
             else
             {
                 using (SolidBrush b = new SolidBrush(c))
@@ -1346,6 +1485,64 @@ namespace ShortcutPanel
     }
 
     // ======================= 自定义标题栏（一体化窗口） =======================
+    // ======================= 视图切换按钮（系统页用） =======================
+    internal class ViewButton : Control
+    {
+        private float _scale;
+        private bool _hover;
+        private string _label = "视图：字母";
+
+        public ViewButton(float scale)
+        {
+            _scale = scale;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                     ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            BackColor = Theme.Bg;
+            Cursor = Cursors.Hand;
+            Font = new Font("Microsoft YaHei UI", 8.5f);
+            Height = (int)Math.Round(30 * scale);
+            SetLabel("字母");
+        }
+
+        public void SetLabel(string view)
+        {
+            _label = "视图：" + view;
+            Size sz = TextRenderer.MeasureText(_label + "   ", Font);
+            Width = sz.Width + (int)Math.Round(20 * _scale);
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
+        protected override void OnMouseLeave(EventArgs e) { _hover = false; Invalidate(); base.OnMouseLeave(e); }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(BackColor);
+
+            Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
+            using (GraphicsPath p = DrawUtil.Round(r, (int)Math.Round(7 * _scale)))
+            {
+                using (SolidBrush b = new SolidBrush(_hover ? Theme.HoverBg : Theme.Bg)) g.FillPath(b, p);
+                using (Pen pen = new Pen(Theme.Border)) g.DrawPath(pen, p);
+            }
+
+            Rectangle tr = new Rectangle((int)Math.Round(9 * _scale), 0,
+                Width - (int)Math.Round(22 * _scale), Height);
+            TextRenderer.DrawText(g, _label, Font, tr, Theme.SubText,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix |
+                TextFormatFlags.EndEllipsis);
+
+            int cx = Width - (int)Math.Round(11 * _scale);
+            int cy = Height / 2;
+            int s = Math.Max(3, (int)Math.Round(3.5 * _scale));
+            using (SolidBrush b = new SolidBrush(Theme.SubText))
+                g.FillPolygon(b, new Point[] {
+                    new Point(cx - s, cy - s / 2), new Point(cx + s, cy - s / 2), new Point(cx, cy + s) });
+        }
+    }
+
     internal class TitleBar : Control
     {
         [DllImport("user32.dll")]
@@ -1359,15 +1556,27 @@ namespace ShortcutPanel
 
         private float _scale;
         private Bitmap _icon;
-        private string _title = "菜单";
         private int _hover = -1;
         private int _pressed = -1;
         private int _btnW;
 
+        // 两个页面标签：0 = 我的（自定义面板），1 = 系统（开始菜单里的应用）
+        private static readonly string[] PageTabs = { "我的", "系统" };
+        private int _page;
+        private int _tabHover = -1;
+        private int _tabPressed = -1;
+
         public event EventHandler MinClick;
         public event EventHandler MaxClick;
         public event EventHandler CloseClick;
+        public event EventHandler PageChanged;
         public bool IsMaximized;
+
+        public int Page
+        {
+            get { return _page; }
+            set { if (_page != value) { _page = value; Invalidate(); } }
+        }
 
         public TitleBar(float scale, Bitmap icon)
         {
@@ -1381,6 +1590,24 @@ namespace ShortcutPanel
         }
 
         private int S(int v) { return (int)Math.Round(v * _scale); }
+
+        // 标签从图标右侧开始排
+        private int TabLeft { get { return S(14) + S(16) + S(10); } }
+        private int TabWidth { get { return S(54); } }
+        private int TabGap { get { return S(6); } }
+        private int TabHeight { get { return S(24); } }
+
+        private int HitTab(int x, int y)
+        {
+            if (y < (Height - TabHeight) / 2 - S(3) || y > (Height + TabHeight) / 2 + S(3)) return -1;
+            int left = TabLeft;
+            for (int i = 0; i < PageTabs.Length; i++)
+            {
+                int l = left + i * (TabWidth + TabGap);
+                if (x >= l && x < l + TabWidth) return i;
+            }
+            return -1;
+        }
 
         private int HitButton(int x)
         {
@@ -1396,6 +1623,9 @@ namespace ShortcutPanel
         {
             int b = HitButton(e.X);
             if (b != _hover) { _hover = b; Invalidate(); }
+
+            int tab = _dragging ? -1 : HitTab(e.X, e.Y);
+            if (tab != _tabHover) { _tabHover = tab; Invalidate(); }
 
             if (_dragging)
             {
@@ -1434,6 +1664,7 @@ namespace ShortcutPanel
         protected override void OnMouseLeave(EventArgs e)
         {
             if (_hover != -1) { _hover = -1; Invalidate(); }
+            if (_tabHover != -1) { _tabHover = -1; Invalidate(); }
             base.OnMouseLeave(e);
         }
 
@@ -1443,6 +1674,10 @@ namespace ShortcutPanel
 
             int b = HitButton(e.X);
             if (b >= 0) { _pressed = b; Invalidate(); return; }
+
+            // 标签按下去只点亮，松手时才真的切页面（跟普通按钮一致）
+            int tab = HitTab(e.X, e.Y);
+            if (tab >= 0) { _tabPressed = tab; Invalidate(); return; }
 
             // 空白处按下：自己拖动窗口
             Form f = FindForm();
@@ -1466,7 +1701,17 @@ namespace ShortcutPanel
             int b = HitButton(e.X);
             int p = _pressed;
             _pressed = -1;
+
+            int tab = HitTab(e.X, e.Y);
+            int tp = _tabPressed;
+            _tabPressed = -1;
             Invalidate();
+
+            if (tp >= 0 && tp == tab && PageChanged != null)
+            {
+                Page = tp;
+                PageChanged(this, EventArgs.Empty);
+            }
 
             if (p >= 0 && p == b)
             {
@@ -1491,7 +1736,7 @@ namespace ShortcutPanel
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             g.Clear(Theme.Bg);
 
-            // 左侧图标 + 标题
+            // 左侧图标 + 页面切换标签
             int iconPx = S(16);
             int x = S(14);
             if (_icon != null)
@@ -1500,11 +1745,31 @@ namespace ShortcutPanel
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.DrawImage(_icon, ir);
             }
-            int tx = x + iconPx + S(8);
-            Rectangle tr = new Rectangle(tx, 0, Math.Max(10, Width - _btnW * 3 - tx), Height);
-            TextRenderer.DrawText(g, _title, Font, tr, Theme.Text,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix |
-                TextFormatFlags.EndEllipsis);
+
+            int tabTop = (Height - TabHeight) / 2;
+            for (int i = 0; i < PageTabs.Length; i++)
+            {
+                int l = TabLeft + i * (TabWidth + TabGap);
+                Rectangle r = new Rectangle(l, tabTop, TabWidth, TabHeight);
+                bool on = (i == _page);
+                bool hov = (i == _tabHover);
+
+                using (GraphicsPath path = DrawUtil.Round(r, TabHeight / 2))
+                {
+                    if (on)
+                    {
+                        using (SolidBrush b = new SolidBrush(Theme.AccentSoft)) g.FillPath(b, path);
+                        using (Pen pen = new Pen(Theme.Accent, 1f)) g.DrawPath(pen, path);
+                    }
+                    else if (hov || i == _tabPressed)
+                    {
+                        using (SolidBrush b = new SolidBrush(Theme.HoverBg)) g.FillPath(b, path);
+                    }
+                }
+
+                TextRenderer.DrawText(g, PageTabs[i], Font, r, on ? Theme.Accent : Theme.SubText,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
 
             // 右侧三个按钮
             for (int i = 0; i < 3; i++)
@@ -1695,21 +1960,24 @@ namespace ShortcutPanel
         public string GroupName = "";
         public int Count;
         public bool Collapsed;
+        // 字母视图用：只画一个灰色字母，没有箭头、数字和分隔线，跟开始菜单的索引一样
+        public bool Simple;
         private bool _hover;
         private readonly float _scale;
 
         public event EventHandler Toggle;
 
-        public GroupHeader(string name, int count, bool collapsed, float scale)
+        public GroupHeader(string name, int count, bool collapsed, float scale, bool simple)
         {
             GroupName = name;
             Count = count;
             Collapsed = collapsed;
+            Simple = simple;
             _scale = scale;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             BackColor = Theme.Bg;
-            Height = (int)(34 * scale);
+            Height = (int)((simple ? 28 : 34) * scale);
             Cursor = Cursors.Hand;
         }
 
@@ -1728,6 +1996,16 @@ namespace ShortcutPanel
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
             g.Clear(BackColor);
+
+            if (Simple)
+            {
+                // 纯文字字母：小号、灰色、无装饰
+                using (Font f = new Font("Microsoft YaHei UI", 9f))
+                using (SolidBrush b = new SolidBrush(_hover ? Theme.Text : Theme.SubText))
+                    g.DrawString(GroupName, f, b, (int)(24 * _scale),
+                        (Height - g.MeasureString(GroupName, f).Height) / 2f);
+                return;
+            }
 
             int pad = (int)(2 * _scale);
             int cx = pad + (int)(9 * _scale);
@@ -1781,6 +2059,13 @@ namespace ShortcutPanel
         private bool _selected;
         public bool Dragging;
 
+        // 列表视图：一行一个，小图标 + 单行名称
+        public bool ListMode;
+        // 紧凑网格（字母视图）：固定的小图标位置和更紧的排版
+        private bool _compact;
+        private float _scale = 1f;
+        private int _listIconPx;
+
         // true = 单击打开，false = 双击打开（全局开关）
         public static bool SingleClickOpen = true;
 
@@ -1794,6 +2079,7 @@ namespace ShortcutPanel
             Entry = entry;
             _icon = icon;
             _iconPx = iconPx;
+            _scale = scale;
 
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
                      ControlStyles.UserPaint | ControlStyles.ResizeRedraw |
@@ -1818,6 +2104,24 @@ namespace ShortcutPanel
 
         public Bitmap IconImage { get { return _icon; } }
         public int IconPx { get { return _iconPx; } }
+
+        // 切到列表模式：撑满一行，图标缩小
+        public void UseListMode(int width, int px)
+        {
+            ListMode = true;
+            _listIconPx = px;
+            Size = new Size(width, (int)Math.Round(42 * _scale));
+            Margin = new Padding(0, (int)Math.Round(1 * _scale), 0, 0);
+        }
+
+        // 紧凑网格（字母视图）：小图标、小字、窄磁贴，跟开始菜单的密排一样
+        public void UseCompactMode(int w, int h)
+        {
+            _compact = true;
+            Size = new Size(w, h);
+            Margin = new Padding((int)Math.Round(1 * _scale), 0, (int)Math.Round(1 * _scale), (int)Math.Round(6 * _scale));
+            Font = new Font("Microsoft YaHei UI", 8f);
+        }
 
         public void SetIcon(Bitmap bmp)
         {
@@ -1864,7 +2168,7 @@ namespace ShortcutPanel
             Rectangle r = new Rectangle(0, 0, Width - 1, Height - 1);
             if (_hover || _selected || Dragging)
             {
-                using (GraphicsPath p = DrawUtil.Round(r, (int)(10 * (Width / 100.0))))
+                using (GraphicsPath p = DrawUtil.Round(r, ListMode ? (int)(7 * _scale) : (int)(10 * (Width / 100.0))))
                 {
                     using (SolidBrush b = new SolidBrush((_selected || Dragging) ? Theme.AccentSoft : Theme.Card))
                         g.FillPath(b, p);
@@ -1888,8 +2192,34 @@ namespace ShortcutPanel
 
             if (_icon != null)
             {
+                if (ListMode)
+                {
+                    // 列表：图标靠左，垂直居中，名称单行
+                    int side = _listIconPx > 0 ? _listIconPx : _iconPx;
+                    Rectangle lir = new Rectangle((int)(10 * _scale), (Height - side) / 2, side, side);
+                    if (Dragging)
+                    {
+                        using (ImageAttributes ia = new ImageAttributes())
+                        {
+                            ColorMatrix cm = new ColorMatrix();
+                            cm.Matrix33 = 0.22f;
+                            ia.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+                            g.DrawImage(_icon, lir, 0, 0, _icon.Width, _icon.Height, GraphicsUnit.Pixel, ia);
+                        }
+                    }
+                    else g.DrawImage(_icon, lir);
+
+                    int lx = lir.Right + (int)(12 * _scale);
+                    Rectangle lr = new Rectangle(lx, 0, Math.Max(20, Width - lx - (int)(12 * _scale)), Height);
+                    Color lc = Dragging ? Color.FromArgb(178, 183, 192) : (Entry.Broken ? Theme.SubText : Theme.Text);
+                    TextRenderer.DrawText(g, Entry.DisplayName, Font, lr, lc,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+                        TextFormatFlags.NoPrefix);
+                    return;
+                }
+
                 int ix = (Width - _iconPx) / 2;
-                int iy = (int)(8 * (Width / 100.0));
+                int iy = _compact ? (int)Math.Round(6 * _scale) : (int)(8 * (Width / 100.0));
                 Rectangle ir = new Rectangle(ix, iy, _iconPx, _iconPx);
 
                 if (Dragging)
@@ -1909,9 +2239,17 @@ namespace ShortcutPanel
                 }
             }
 
-            int top = (int)(8 * (Width / 100.0)) + _iconPx + (int)(5 * (Width / 100.0));
-            Rectangle tr = new Rectangle((int)(5 * (Width / 100.0)), top,
-                Width - (int)(10 * (Width / 100.0)), Height - top - (int)(2 * (Width / 100.0)));
+            int top = _compact
+                ? (int)Math.Round(6 * _scale) + _iconPx + (int)Math.Round(7 * _scale)
+                : (int)(8 * (Width / 100.0)) + _iconPx + (int)(5 * (Width / 100.0));
+            int padX = _compact ? (int)Math.Round(1 * _scale) : (int)(5 * (Width / 100.0));
+            Rectangle tr = new Rectangle(padX, top, Width - padX * 2, Height - top - (int)(2 * (Width / 100.0)));
+            if (_compact)
+            {
+                // 开始菜单那样最多两行，多的用省略号收掉，不咬到下一行
+                int twoLines = (int)Math.Round(30 * _scale);
+                tr.Height = Math.Min(tr.Height, twoLines);
+            }
             if (tr.Height < 10) tr.Height = 10;
 
             Color tc = Dragging ? Color.FromArgb(178, 183, 192) : (Entry.Broken ? Theme.SubText : Theme.Text);
@@ -2112,7 +2450,7 @@ namespace ShortcutPanel
     internal static class Updater
     {
         // 发版时改这里，并让 GitHub 上的 tag 与它一致（tag 可以带 v 前缀）
-        public const string CurrentVersion = "1.0.1";
+        public const string CurrentVersion = "1.0.2";
 
         // 默认更新仓库，可在 panel.cfg 的 updaterepo= 里改掉，不用重新编译
         public const string DefaultRepo = "ls888a/Launcher";
@@ -2620,6 +2958,10 @@ namespace ShortcutPanel
         private string _appsDir;
 
         private List<AppEntry> _all = new List<AppEntry>();
+        // 开始菜单扫描结果缓存，来回切页面不用重扫
+        private List<AppEntry> _sysCache;
+        // 当前页面：0 = 我的（Apps 文件夹），1 = 系统（开始菜单）
+        private int _page;
         private Dictionary<string, Bitmap> _iconCache = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
         private Dictionary<string, byte[]> _iconStore = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         private Dictionary<string, string> _iconKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -2649,6 +2991,10 @@ namespace ShortcutPanel
         private IconButton _btnRefresh;
         private IconButton _btnFolder;
         private IconButton _btnMore;
+        private ViewButton _viewBtn;
+        private IconButton _searchBtn;
+        // 搜索栏平时收起，只留一个放大镜按钮
+        private bool _searchOpen;
         private ToolTip _tip;
 
         private System.Windows.Forms.Timer _debounce;
@@ -2697,6 +3043,7 @@ namespace ShortcutPanel
             BuildUi();
             LoadEntries();
             Render();
+            UpdateViewLabel();
             SetupWatcher();
             Application.AddMessageFilter(new WheelFilter(_flow, _scale, ScrollBy));
 
@@ -2816,6 +3163,7 @@ namespace ShortcutPanel
                 SyncMaximizedState();
             };
             _titleBar.CloseClick += delegate { Close(); };
+            _titleBar.PageChanged += delegate { SwitchPage(_titleBar.Page); };
             Controls.Add(_titleBar);
 
             _searchBox = new SearchBox(_scale);
@@ -2838,12 +3186,10 @@ namespace ShortcutPanel
             };
             _search.LostFocus += delegate
             {
-                if (_search.Text.Trim().Length == 0)
+                if (_search.Text.Trim().Length == 0 || _search.Text == PhText)
                 {
-                    _suppressSearch = true;
-                    _search.Text = PhText;
-                    _search.ForeColor = Theme.SubText;
-                    _suppressSearch = false;
+                    // 空着离开就恢复占位并收起，回到只有放大镜按钮的状态
+                    CloseSearch();
                 }
             };
             _search.TextChanged += delegate
@@ -2854,16 +3200,7 @@ namespace ShortcutPanel
             };
             _search.KeyDown += OnSearchKeyDown;
 
-            _searchBox.ClearClicked += delegate
-            {
-                _suppressSearch = true;
-                _search.Text = PhText;
-                _search.ForeColor = Theme.SubText;
-                _suppressSearch = false;
-                _searchBox.SetClearVisible(false);
-                ActiveControl = null;
-                Render();
-            };
+            _searchBox.ClearClicked += delegate { CloseSearch(); };
 
             _btnRefresh = new IconButton(IconKind.Refresh, _scale);
             _btnRefresh.Click += delegate { Rebuild(); };
@@ -2877,10 +3214,23 @@ namespace ShortcutPanel
             _btnMore.Click += delegate { ShowMoreMenu(); };
             _header.Controls.Add(_btnMore);
 
+            // 仅系统页显示：视图切换（字母 / 类别 / 网格 / 列表）
+            _viewBtn = new ViewButton(_scale);
+            _viewBtn.Visible = false;
+            _viewBtn.Click += delegate { ShowViewMenu(); };
+            _tip.SetToolTip(_viewBtn, "切换当前页的显示方式");
+            _header.Controls.Add(_viewBtn);
+
             _header.Resize += delegate { LayoutHeader(); };
             _tip.SetToolTip(_btnRefresh, "刷新面板");
             _tip.SetToolTip(_btnFolder, "打开快捷方式文件夹");
             _tip.SetToolTip(_btnMore, "更多");
+
+            // 搜索按钮：搜索栏收起时显示，点一下展开
+            _searchBtn = new IconButton(IconKind.Search, _scale);
+            _searchBtn.Click += delegate { OpenSearch(); };
+            _tip.SetToolTip(_searchBtn, "搜索");
+            _header.Controls.Add(_searchBtn);
 
             // 底部状态栏已移除
 
@@ -2947,6 +3297,8 @@ namespace ShortcutPanel
         {
             base.OnResize(e);
             SyncMaximizedState();
+            // 拖边缩放时先不裁圆角，松手后一次性补上，避免每一帧重建 Region 导致闪烁
+            if (_rzMode == RZ_NONE) ApplyRoundRegion();
         }
 
         // ---------- 无边框窗口自己拖边缩放 ----------
@@ -2982,6 +3334,10 @@ namespace ShortcutPanel
             _rzStartCursor = Cursor.Position;
             _rzStartBounds = Bounds;
             Capture = true;
+            // 拖动期间：取消圆角（系统裁剪 + 自绘 Region 都关掉），松手再补回来。
+            // 否则窗口宽度一变，DWM 和 Region 都在重算遮罩，右上角会闪黑边。
+            try { int noRound = 1; DwmSetWindowAttribute(Handle, 33, ref noRound, 4); } catch { }
+            if (Region != null) { Region old = Region; Region = null; old.Dispose(); }
         }
 
         private void OnFormMouseMove(object sender, MouseEventArgs e)
@@ -3031,6 +3387,7 @@ namespace ShortcutPanel
             {
                 _rzMode = RZ_NONE;
                 Capture = false;
+                ApplyRoundCorner();
                 SaveBoundsOnly();
             }
         }
@@ -3044,6 +3401,8 @@ namespace ShortcutPanel
                 cp.Style |= 0x00020000;      // WS_MINIMIZEBOX
                 cp.Style |= 0x00080000;      // WS_SYSMENU
                 cp.ClassStyle |= 0x00020000; // CS_DROPSHADOW：无边框也保留投影
+                // 整窗离屏合成：缩放/拖动时不会出现「重绘没跟上」的黑条
+                cp.ExStyle |= 0x02000000;    // WS_EX_COMPOSITED
                 return cp;
             }
         }
@@ -3154,9 +3513,61 @@ namespace ShortcutPanel
             _btnRefresh.Location = new Point(right - btn, top);
             right -= btn + gap;
 
-            int sw = right - pad;
-            if (sw < S(120)) sw = S(120);
-            _searchBox.SetBounds(pad, (_header.Height - S(36)) / 2, sw, S(36));
+            // 视图按钮：两页都在刷新按钮左边（推荐/网格/列表都走这里）
+            if (_viewBtn != null)
+            {
+                _viewBtn.Visible = true;
+                _viewBtn.Location = new Point(right - _viewBtn.Width, top + (btn - _viewBtn.Height) / 2);
+                right -= _viewBtn.Width + gap;
+            }
+
+            // 搜索：收起时按钮占位，展开时搜索框顶上去、按钮隐藏
+            if (_searchBtn != null)
+            {
+                _searchBtn.Visible = !_searchOpen;
+                if (_searchBtn.Visible)
+                {
+                    _searchBtn.Location = new Point(right - btn, top);
+                    right -= btn + gap;
+                }
+            }
+
+            _searchBox.Visible = _searchOpen;
+            if (_searchOpen)
+            {
+                int sw = right - pad;
+                if (sw < S(120)) sw = S(120);
+                _searchBox.SetBounds(pad, (_header.Height - S(36)) / 2, sw, S(36));
+            }
+        }
+
+        // ---------- 搜索栏展开 / 收起 ----------
+        private void OpenSearch()
+        {
+            if (_searchOpen) return;
+            _searchOpen = true;
+            LayoutHeader();
+            _searchBox.Visible = true;
+            _searchBox.BringToFront();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+            _search.Focus();
+            _searchBox.Box.Focus();
+            _searchBox.Box.SelectAll();
+        }
+
+        private void CloseSearch()
+        {
+            if (!_searchOpen) return;
+            _searchOpen = false;
+            _suppressSearch = true;
+            _search.Text = PhText;
+            _search.ForeColor = Theme.SubText;
+            _suppressSearch = false;
+            _searchBox.SetClearVisible(false);
+            ActiveControl = null;
+            LayoutHeader();
+            Render();
         }
 
         private void HeaderPaint(object sender, PaintEventArgs e)
@@ -3174,8 +3585,90 @@ namespace ShortcutPanel
             return t;
         }
 
+        // ---------- 页面切换 ----------
+        private void SwitchPage(int page)
+        {
+            if (page == _page) return;
+            _page = page;
+            _titleBar.Page = page;
+            CancelDrag();
+            ClearSelection();
+            _scrollY = 0;
+            LayoutHeader();
+            UpdateViewLabel();
+            Rebuild();
+        }
+
+        // ---------- 视图（两页共用一套，各自记自己的设置） ----------
+        private static string ViewName(string v)
+        {
+            switch (v)
+            {
+                case "group": return "类别";
+                case "grid": return "网格";
+                case "list": return "列表";
+                default: return "字母";
+            }
+        }
+
+        // 当前页在用的视图，缺省：系统页列表、我的页类别
+        private string CurView
+        {
+            get
+            {
+                if (_page == 1) return _cfg.SysView ?? "list";
+                return _cfg.MyView ?? "group";
+            }
+        }
+
+        private void SetCurView(string key)
+        {
+            if (_page == 1) _cfg.SysView = key; else _cfg.MyView = key;
+        }
+
+        private void UpdateViewLabel()
+        {
+            if (_viewBtn != null) _viewBtn.SetLabel(ViewName(CurView));
+        }
+
+        private ToolStripMenuItem SysViewItem(string label, string key)
+        {
+            ToolStripMenuItem it = new ToolStripMenuItem(label);
+            it.Checked = string.Equals(CurView, key, StringComparison.OrdinalIgnoreCase);
+            it.Click += delegate
+            {
+                if (string.Equals(CurView, key, StringComparison.OrdinalIgnoreCase)) return;
+                SetCurView(key);
+                _cfg.Save(_cfgPath);
+                UpdateViewLabel();
+                Render();
+            };
+            return it;
+        }
+
+        private void ShowViewMenu()
+        {
+            ContextMenuStrip cm = NewMenu();
+            if (_page == 1)
+            {
+                cm.Items.Add(SysViewItem("字母（同开始菜单）", "letter"));
+                cm.Items.Add(SysViewItem("类别", "group"));
+            }
+            else
+            {
+                cm.Items.Add(SysViewItem("类别", "group"));
+                cm.Items.Add(SysViewItem("字母", "letter"));
+            }
+            cm.Items.Add(SysViewItem("网格", "grid"));
+            cm.Items.Add(SysViewItem("列表", "list"));
+            FinishMenu(cm);
+            cm.Show(_viewBtn, new Point(0, _viewBtn.Height + 4));
+        }
+
         private void LoadEntries()
         {
+            if (_page == 1) { LoadSystemEntries(); return; }
+
             _all.Clear();
             try { if (!Directory.Exists(_appsDir)) Directory.CreateDirectory(_appsDir); }
             catch { }
@@ -3211,6 +3704,172 @@ namespace ShortcutPanel
             }
 
             ApplySort();
+        }
+
+        // ---------- 系统页面：读开始菜单里的全部应用 ----------
+        private void LoadSystemEntries()
+        {
+            _all.Clear();
+            if (_sysCache == null)
+            {
+                List<AppEntry> list = ScanStartMenu();
+
+                // 再补上商店应用（它们不出现在开始菜单目录里，只能从 AppsFolder 枚举）
+                HashSet<string> names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (AppEntry en in list) names.Add(en.DisplayName);
+                foreach (AppEntry en in ScanAppsFolder())
+                {
+                    if (names.Contains(en.DisplayName)) continue;
+                    names.Add(en.DisplayName);
+                    list.Add(en);
+                }
+
+                list.Sort(delegate(AppEntry a, AppEntry b)
+                {
+                    int r = string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
+                    if (r == 0) r = string.Compare(a.FileName, b.FileName, StringComparison.OrdinalIgnoreCase);
+                    return r;
+                });
+                _sysCache = list;
+            }
+
+            foreach (AppEntry en in _sysCache)
+            {
+                string g;
+                if (!_cfg.SysGroup.TryGetValue(en.FileName, out g) || g == null || g.Length == 0)
+                    g = GroupGuess.Guess(en.DisplayName + " " + en.FileName);
+                en.Group = g;
+                _all.Add(en);
+            }
+        }
+
+        // 枚举 shell:AppsFolder：和开始菜单「所有应用」同一份清单，含 UWP
+        private static List<AppEntry> ScanAppsFolder()
+        {
+            List<AppEntry> list = new List<AppEntry>();
+            object shellApp = null, ns = null, items = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("Shell.Application");
+                if (t == null) return list;
+                shellApp = Activator.CreateInstance(t);
+                ns = t.InvokeMember("NameSpace", BindingFlags.InvokeMethod, null, shellApp,
+                    new object[] { "shell:AppsFolder" });
+                if (ns == null) return list;
+
+                items = ns.GetType().InvokeMember("Items", BindingFlags.InvokeMethod, null, ns, null);
+                if (items == null) return list;
+
+                Type ti = items.GetType();
+                int n = (int)ti.InvokeMember("Count", BindingFlags.GetProperty, null, items, null);
+
+                for (int i = 0; i < n; i++)
+                {
+                    try
+                    {
+                        object it = ti.InvokeMember("Item", BindingFlags.InvokeMethod, null, items, new object[] { i });
+                        if (it == null) continue;
+
+                        Type tt = it.GetType();
+                        string name = tt.InvokeMember("Name", BindingFlags.GetProperty, null, it, null) as string;
+                        string path = tt.InvokeMember("Path", BindingFlags.GetProperty, null, it, null) as string;
+                        if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(path)) continue;
+                        if (name.Trim().Length == 0) continue;
+
+                        // 只要 AUMID 形式的条目；带盘符的是传统程序，前面那轮已经拿到了
+                        if (path.IndexOf(":\\", StringComparison.Ordinal) >= 0) continue;
+                        if (path.IndexOf('!') < 0) continue;
+
+                        AppEntry en = new AppEntry();
+                        en.Aumid = path;
+                        en.FilePath = "shell:AppsFolder\\" + path;
+                        en.FileName = path;
+                        en.DisplayName = name.Trim();
+                        en.Group = "";
+                        en.SystemApp = true;
+                        list.Add(en);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (items != null) { try { Marshal.ReleaseComObject(items); } catch { } }
+                if (ns != null) { try { Marshal.ReleaseComObject(ns); } catch { } }
+                if (shellApp != null) { try { Marshal.ReleaseComObject(shellApp); } catch { } }
+            }
+            return list;
+        }
+
+        private static void WalkShortcuts(string dir, List<string> files)
+        {
+            try
+            {
+                foreach (string f in Directory.GetFiles(dir))
+                {
+                    string ext = Path.GetExtension(f).ToLowerInvariant();
+                    if (ext == ".lnk" || ext == ".url" || ext == ".appref-ms") files.Add(f);
+                }
+            }
+            catch { }
+
+            try
+            {
+                foreach (string d in Directory.GetDirectories(dir))
+                {
+                    string name = Path.GetFileName(d).ToLowerInvariant();
+                    // 启动项不是用户要点的应用
+                    if (name == "startup" || name == "启动") continue;
+                    WalkShortcuts(d, files);
+                }
+            }
+            catch { }
+        }
+
+        private static List<AppEntry> ScanStartMenu()
+        {
+            List<string> roots = new List<string>();
+            try { roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), "Programs")); }
+            catch { }
+            try { roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu), "Programs")); }
+            catch { }
+
+            List<AppEntry> list = new List<AppEntry>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (string root in roots)
+            {
+                if (!Directory.Exists(root)) continue;
+                List<string> files = new List<string>();
+                WalkShortcuts(root, files);
+                files.Sort(StringComparer.OrdinalIgnoreCase);
+
+                foreach (string f in files)
+                {
+                    string name = Path.GetFileNameWithoutExtension(f).Trim();
+                    if (name.Length == 0) continue;
+                    // 卸载程序不属于「打开某个软件」
+                    if (name.IndexOf("卸载", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    if (!seen.Add(name)) continue;
+
+                    AppEntry en = new AppEntry();
+                    en.FilePath = f;
+                    en.FileName = Path.GetFileName(f);
+                    en.DisplayName = name;
+                    en.Group = "";
+                    en.SystemApp = true;
+                    list.Add(en);
+                }
+            }
+
+            list.Sort(delegate(AppEntry a, AppEntry b)
+            {
+                int r = string.Compare(a.DisplayName, b.DisplayName, StringComparison.CurrentCultureIgnoreCase);
+                if (r == 0) r = string.Compare(a.FileName, b.FileName, StringComparison.OrdinalIgnoreCase);
+                return r;
+            });
+            return list;
         }
 
         // 名称比较：用系统区域设置，中文按拼音、英文按字母，跟资源管理器一致
@@ -3424,7 +4083,13 @@ namespace ShortcutPanel
             Bitmap bmp = null;
             try
             {
-                bmp = IconHelper.GetReal(path, px);
+                if (path.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase) && path.IndexOf('!') > 0)
+                {
+                    // 商店应用：直接去包目录里挑 logo
+                    string aumid = path.Substring("shell:AppsFolder\\".Length);
+                    bmp = IconHelper.GetUwpIcon(aumid, px);
+                }
+                if (bmp == null) bmp = IconHelper.GetReal(path, px);
             }
             catch { }
 
@@ -3588,7 +4253,10 @@ namespace ShortcutPanel
             {
                 Label empty = new Label();
                 empty.AutoSize = false;
-                empty.Text = "这里还是空的\r\n\r\n把桌面上的快捷方式（.lnk）拖进这个窗口，\r\n或者直接放进 Apps 文件夹，它们就会出现在这里。";
+                if (_page == 1)
+                    empty.Text = "没有从开始菜单里读到应用\r\n\r\n如果你确认系统里装了程序，可以点右上角的刷新按钮再读一次。";
+                else
+                    empty.Text = "这里还是空的\r\n\r\n把桌面上的快捷方式（.lnk）拖进这个窗口，\r\n或者直接放进 Apps 文件夹，它们就会出现在这里。";
                 empty.ForeColor = Theme.SubText;
                 empty.Font = new Font("Microsoft YaHei UI", 10f);
                 empty.TextAlign = ContentAlignment.MiddleCenter;
@@ -3611,9 +4279,54 @@ namespace ShortcutPanel
             else
             {
                 int iconPx = S(_cfg.IconSize);
-                bool grouped = _cfg.Grouped && q.Length == 0;
+                // 每页有自己的视图；搜索时一律摊平成一条流
+                string view = CurView;
+                bool letterView = view == "letter" && q.Length == 0;
+                bool flatView = view == "grid" || view == "list";
+                bool grouped = _cfg.Grouped && q.Length == 0 && !flatView && view == "group";
 
-                if (!grouped)
+                if (letterView)
+                {
+                    List<char> heads = new List<char>();
+                    Dictionary<char, List<AppEntry>> bucket = new Dictionary<char, List<AppEntry>>();
+                    foreach (AppEntry en in shown)
+                    {
+                        char k = LetterIndex.Of(en.DisplayName);
+                        List<AppEntry> list;
+                        if (!bucket.TryGetValue(k, out list))
+                        {
+                            list = new List<AppEntry>();
+                            bucket[k] = list;
+                            heads.Add(k);
+                        }
+                        list.Add(en);
+                    }
+                    heads.Sort(delegate(char a, char b) { return LetterIndex.Rank(a).CompareTo(LetterIndex.Rank(b)); });
+
+                    foreach (char k in heads)
+                    {
+                        string g = k.ToString();
+                        // 两页都有字母分组，折叠状态分开记，省得互相牵连
+                        string ckey = (_page == 1 ? "S:" : "M:") + g;
+                        bool collapsed = _cfg.Collapsed.Contains(ckey);
+                        GroupHeader head = new GroupHeader(g, bucket[k].Count, collapsed, _scale, true);
+                        head.Width = GroupHeaderWidth();
+                        head.Margin = new Padding(0, S(6), 0, 0);
+                        string gname = ckey;
+                        head.Toggle += delegate
+                        {
+                            if (_cfg.Collapsed.Contains(gname)) _cfg.Collapsed.Remove(gname);
+                            else _cfg.Collapsed.Add(gname);
+                            _cfg.Save(_cfgPath);
+                            Render();
+                        };
+                        _canvas.Controls.Add(head);
+
+                        if (collapsed) continue;
+                        foreach (AppEntry en in bucket[k]) AddTile(en, S(32));
+                    }
+                }
+                else if (!grouped)
                 {
                     foreach (AppEntry en in shown) AddTile(en, iconPx);
                 }
@@ -3637,7 +4350,7 @@ namespace ShortcutPanel
                         if (items.Count == 0) continue;
 
                         bool collapsed = _cfg.Collapsed.Contains(g);
-                        GroupHeader head = new GroupHeader(g, items.Count, collapsed, _scale);
+                        GroupHeader head = new GroupHeader(g, items.Count, collapsed, _scale, false);
                         head.Width = GroupHeaderWidth();
                         head.Margin = new Padding(0, S(6), 0, S(2));
                         string gname = g;
@@ -3775,6 +4488,14 @@ namespace ShortcutPanel
         {
             Bitmap icon = GetIcon(en.FilePath);
             IconTile tile = new IconTile(en, icon, iconPx, _scale);
+
+            // 列表视图：一行一个，图标缩小到 28
+            string cv = CurView;
+            if (cv == "list" && GetQuery().Length == 0)
+                tile.UseListMode(Math.Max(S(160), _canvas.Width - S(18)), S(28));
+            // 字母视图：密排小磁贴
+            else if (cv == "letter" && GetQuery().Length == 0)
+                tile.UseCompactMode(S(86), S(86));
             _tileMap[en.FilePath] = tile;
             tile.Launch += delegate(object s, EventArgs e2) { OnTileLaunch((IconTile)s); };
             tile.ContextRequested += delegate(object s, EventArgs e2) { ShowTileMenu((IconTile)s); };
@@ -3796,6 +4517,8 @@ namespace ShortcutPanel
         private void RebuildWithIcons()
         {
             ClearIconCache();
+            // 手动刷新时把开始菜单也重扫一遍，新装的软件才会出现
+            _sysCache = null;
             LoadEntries();
             Render();
         }
@@ -3816,6 +4539,19 @@ namespace ShortcutPanel
         {
             try
             {
+                // 商店应用没有可执行文件，交给外壳按 AUMID 激活
+                if (path.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase))
+                {
+                    ProcessStartInfo uwp = new ProcessStartInfo();
+                    uwp.FileName = "explorer.exe";
+                    uwp.Arguments = "\"" + path + "\"";
+                    uwp.UseShellExecute = true;
+                    Process.Start(uwp);
+
+                    if (_cfg != null && _cfg.MinimizeOnLaunch) MinimizeSoon();
+                    return;
+                }
+
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = path;
                 psi.UseShellExecute = true;
@@ -3824,26 +4560,28 @@ namespace ShortcutPanel
                 Process.Start(psi);
 
                 // 启动成功后把面板收进任务栏（给系统一点时间把新窗口顶上来）
-                if (_cfg != null && _cfg.MinimizeOnLaunch && !admin)
-                {
-                    Timer t = new Timer();
-                    t.Interval = 450;
-                    t.Tick += delegate
-                    {
-                        t.Stop();
-                        t.Dispose();
-                        if (IsDisposed) return;
-                        if (WindowState != FormWindowState.Minimized)
-                            WindowState = FormWindowState.Minimized;
-                    };
-                    t.Start();
-                }
+                if (_cfg != null && _cfg.MinimizeOnLaunch && !admin) MinimizeSoon();
             }
             catch (Exception ex)
             {
                 MessageBox.Show(this, "无法启动：\r\n" + path + "\r\n\r\n" + ex.Message,
                     "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
+        }
+
+        private void MinimizeSoon()
+        {
+            Timer t = new Timer();
+            t.Interval = 450;
+            t.Tick += delegate
+            {
+                t.Stop();
+                t.Dispose();
+                if (IsDisposed) return;
+                if (WindowState != FormWindowState.Minimized)
+                    WindowState = FormWindowState.Minimized;
+            };
+            t.Start();
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -3853,8 +4591,12 @@ namespace ShortcutPanel
             {
                 if (keyData == Keys.Delete)
                 {
-                    List<IconTile> sel = SelectedTiles();
-                    if (sel.Count > 0) { DeleteEntries(sel); return true; }
+                    // 系统页面只读，Delete 不删东西
+                    if (_page == 0)
+                    {
+                        List<IconTile> sel = SelectedTiles();
+                        if (sel.Count > 0) { DeleteEntries(sel); return true; }
+                    }
                 }
                 else if (keyData == (Keys.Control | Keys.A))
                 {
@@ -3989,6 +4731,9 @@ namespace ShortcutPanel
             if (tile == null || e.Button != MouseButtons.Left) return;
 
             _pressPoint = Cursor.Position;
+
+            // 系统页面不支持拖拽排序
+            if (_page == 1) return;
 
             // Ctrl / Shift 是多选手势，别顺手武装拖拽排序
             if ((ModifierKeys & (Keys.Control | Keys.Shift)) != 0) return;
@@ -4226,6 +4971,79 @@ namespace ShortcutPanel
 
             ContextMenuStrip cm = NewMenu();
 
+            // 系统页面是只读的：只给打开和定位，不给改名/归类/隐藏/删除
+            if (_page == 1)
+            {
+                if (sel.Count > 1)
+                {
+                    ToolStripMenuItem head = new ToolStripMenuItem("已选 " + sel.Count + " 项");
+                    head.Enabled = false;
+                    cm.Items.Add(head);
+                    cm.Items.Add(new ToolStripSeparator());
+                    List<IconTile> batch = sel;
+                    cm.Items.Add("打开全部", null, delegate
+                    {
+                        foreach (IconTile t in batch) Launch(t.Entry.FilePath, false);
+                    });
+                    cm.Items.Add(new ToolStripSeparator());
+                    cm.Items.Add("选择全部", null, delegate { SelectAllTiles(); });
+                    cm.Items.Add("取消多选", null, delegate { ClearSelection(); });
+                }
+                else
+                {
+                    cm.Items.Add("打开", null, delegate { Launch(en.FilePath, false); });
+                    if (en.Aumid == null) cm.Items.Add("以管理员身份运行", null, delegate { Launch(en.FilePath, true); });
+                    cm.Items.Add(new ToolStripSeparator());
+
+                    if (en.Aumid == null)
+                    {
+                        cm.Items.Add("打开文件所在位置", null, delegate
+                        {
+                            try { Process.Start("explorer.exe", "/select,\"" + en.FilePath + "\""); }
+                            catch { }
+                        });
+                        cm.Items.Add(new ToolStripMenuItem("复制路径", null, delegate
+                        {
+                            try { Clipboard.SetText(en.FilePath); } catch { }
+                        }));
+                        cm.Items.Add(new ToolStripSeparator());
+                    }
+
+                    // 分类：系统页有自己的记录，改的是它显示在哪个组，不会动系统里的东西
+                    // 字母视图下没有分类可言，就不给这个入口
+                    if (_cfg.SysView != "letter")
+                    {
+                        ToolStripMenuItem miSysGroup = new ToolStripMenuItem("归类到");
+                        foreach (string g in _cfg.Groups)
+                        {
+                            string gg = g;
+                            ToolStripMenuItem it = new ToolStripMenuItem(g);
+                            it.Checked = string.Equals(en.Group, gg, StringComparison.OrdinalIgnoreCase);
+                            it.Click += delegate { SetSystemGroup(en, gg); };
+                            miSysGroup.DropDownItems.Add(it);
+                        }
+                        miSysGroup.DropDownItems.Add(new ToolStripSeparator());
+                        miSysGroup.DropDownItems.Add("新建分类…", null, delegate { NewSystemGroupFor(en); });
+                        miSysGroup.DropDownItems.Add("恢复自动识别", null, delegate
+                        {
+                            _cfg.SysGroup.Remove(en.FileName);
+                            _cfg.Save(_cfgPath);
+                            Rebuild();
+                        });
+                        cm.Items.Add(miSysGroup);
+                    }
+
+                    cm.Items.Add(new ToolStripSeparator());
+                    ToolStripMenuItem tip = new ToolStripMenuItem("系统应用，只读");
+                    tip.Enabled = false;
+                    cm.Items.Add(tip);
+                }
+
+                FinishMenu(cm);
+                cm.Show(Cursor.Position);
+                return;
+            }
+
             if (sel.Count > 1)
             {
                 ToolStripMenuItem head = new ToolStripMenuItem("已选 " + sel.Count + " 项");
@@ -4307,6 +5125,29 @@ namespace ShortcutPanel
 
             FinishMenu(cm);
             cm.Show(Cursor.Position);
+        }
+
+        // 系统页面的分类：只记在 panel.cfg 里，不影响开始菜单
+        private void SetSystemGroup(AppEntry en, string group)
+        {
+            if (group == null || group.Length == 0) return;
+            _cfg.AddGroup(group);
+            _cfg.SysGroup[en.FileName] = group;
+            _cfg.Save(_cfgPath);
+            Rebuild();
+        }
+
+        private void NewSystemGroupFor(AppEntry en)
+        {
+            using (PromptDialog dlg = new PromptDialog("新建分类", "分类名称：", "", _scale))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                string v = dlg.Value;
+                if (v == null) return;
+                v = v.Trim();
+                if (v.Length == 0) return;
+                SetSystemGroup(en, v);
+            }
         }
 
         private void RenameEntry(AppEntry en)
@@ -4553,37 +5394,7 @@ namespace ShortcutPanel
         {
             ContextMenuStrip cm = NewMenu();
 
-            cm.Items.Add("刷新面板", null, delegate { Rebuild(); });
-            cm.Items.Add("打开快捷方式文件夹", null, delegate { OpenFolder(); });
             cm.Items.Add("检查更新（当前 v" + Updater.CurrentVersion + "）", null, delegate { CheckForUpdate(false); });
-            cm.Items.Add(new ToolStripSeparator());
-
-            ToolStripMenuItem sortItem = new ToolStripMenuItem("排序方式");
-            AddSortItem(sortItem, "手动排序（拖拽）", "manual");
-            AddSortItem(sortItem, "名称 A → Z", "name");
-            AddSortItem(sortItem, "名称 Z → A", "name_desc");
-            AddSortItem(sortItem, "按类型", "type");
-            cm.Items.Add(sortItem);
-
-            ToolStripMenuItem miGrouped = new ToolStripMenuItem("按分类分组");
-            miGrouped.Checked = _cfg.Grouped;
-            miGrouped.Click += delegate
-            {
-                _cfg.Grouped = !_cfg.Grouped;
-                _cfg.Save(_cfgPath);
-                Render();
-            };
-            cm.Items.Add(miGrouped);
-
-            ToolStripMenuItem miExpand = new ToolStripMenuItem("全部展开");
-            miExpand.Click += delegate
-            {
-                _cfg.Collapsed.Clear();
-                _cfg.Save(_cfgPath);
-                Render();
-            };
-            cm.Items.Add(miExpand);
-
             cm.Items.Add(new ToolStripSeparator());
 
             ToolStripMenuItem openItem = new ToolStripMenuItem("打开方式");
@@ -4735,13 +5546,7 @@ namespace ShortcutPanel
         {
             if (e.KeyCode == Keys.Escape)
             {
-                _suppressSearch = true;
-                _search.Text = PhText;
-                _search.ForeColor = Theme.SubText;
-                _suppressSearch = false;
-                _searchBox.SetClearVisible(false);
-                ActiveControl = null;
-                Render();
+                CloseSearch();
                 e.Handled = true;
             }
         }
@@ -4750,7 +5555,7 @@ namespace ShortcutPanel
         {
             if (e.Control && e.KeyCode == Keys.F)
             {
-                _search.Focus();
+                OpenSearch();
                 _search.SelectAll();
                 e.Handled = true;
             }
@@ -4768,6 +5573,9 @@ namespace ShortcutPanel
             if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
             string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
             if (files == null) return;
+
+            // 拖进来的东西都是往「我的」里加，先切回那一页
+            if (_page == 1) SwitchPage(0);
 
             int added = 0;
             int skipped = 0;
@@ -4864,12 +5672,47 @@ namespace ShortcutPanel
         {
             base.OnHandleCreated(e);
             ApplyDarkTitleBar();
+            ApplyRoundCorner();
         }
 
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
             ApplyDarkTitleBar();
+            ApplyRoundCorner();
+        }
+
+        // 窗口圆角：先让系统裁（Win11 平滑），再用 Region 兜底（无边框窗口系统不裁）
+        private void ApplyRoundCorner()
+        {
+            try
+            {
+                int round = 2;   // DWMWCP_ROUND
+                DwmSetWindowAttribute(Handle, 33, ref round, 4);
+            }
+            catch { }
+            ApplyRoundRegion();
+        }
+
+        private void ApplyRoundRegion()
+        {
+            try
+            {
+                if (WindowState == FormWindowState.Maximized)
+                {
+                    if (Region != null) { Region old = Region; Region = null; old.Dispose(); }
+                    return;
+                }
+                if (Width <= 0 || Height <= 0) return;
+                int r = S(10);
+                using (GraphicsPath p = DrawUtil.Round(new Rectangle(0, 0, Width, Height), r))
+                {
+                    Region old = Region;
+                    Region = new Region(p);
+                    if (old != null) old.Dispose();
+                }
+            }
+            catch { }
         }
 
         private void ApplyDarkTitleBar()
