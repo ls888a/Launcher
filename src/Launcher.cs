@@ -14,6 +14,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Resources;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 // ---- 文件属性（资源管理器「属性 → 详细信息」里显示的那些） ----
 // 版本号要和 Updater.CurrentVersion 保持一致，build.ps1 里会做一次校验
@@ -22,8 +23,8 @@ using System.Windows.Forms;
 [assembly: AssemblyProduct("Launcher")]
 [assembly: AssemblyCompany("LS Studio")]
 [assembly: AssemblyCopyright("LS Studio Copyright © 2026")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
-[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
 [assembly: NeutralResourcesLanguage("zh-CN")]
 [assembly: ComVisible(false)]
 
@@ -949,6 +950,16 @@ namespace ShortcutPanel
         // 启动软件后，面板自动最小化到任务栏
         public bool MinimizeOnLaunch = true;
 
+        // 开机自动启动（写 HKCU 的 Run 项）
+        public bool AutoStart = false;
+        // 贴边自动收起：拖到屏幕左右边缘时缩成一条，鼠标碰到再滑出来
+        public bool EdgeHide = false;
+        // 在任务栏通知区域（托盘）显示图标
+        public bool TrayIcon = true;
+
+        // 把「系统」页排到第一页，「我的」排第二
+        public bool SysFirst = false;
+
         // ---------- 联网更新 ----------
         // 启动时静默检查一次新版本
         public bool AutoUpdate = true;
@@ -1034,6 +1045,22 @@ namespace ShortcutPanel
                     else if (line.StartsWith("minlaunch="))
                     {
                         c.MinimizeOnLaunch = line.Substring(10).Trim() != "0";
+                    }
+                    else if (line.StartsWith("autostart="))
+                    {
+                        c.AutoStart = line.Substring(10).Trim() != "0";
+                    }
+                    else if (line.StartsWith("edgehide="))
+                    {
+                        c.EdgeHide = line.Substring(9).Trim() != "0";
+                    }
+                    else if (line.StartsWith("trayicon="))
+                    {
+                        c.TrayIcon = line.Substring(9).Trim() != "0";
+                    }
+                    else if (line.StartsWith("sysfirst="))
+                    {
+                        c.SysFirst = line.Substring(9).Trim() != "0";
                     }
                     else if (line.StartsWith("autoupdate="))
                     {
@@ -1129,6 +1156,10 @@ namespace ShortcutPanel
             lines.Add("grouped=" + (Grouped ? "1" : "0"));
             lines.Add("open=" + (SingleClick ? "single" : "double"));
             lines.Add("minlaunch=" + (MinimizeOnLaunch ? "1" : "0"));
+            lines.Add("autostart=" + (AutoStart ? "1" : "0"));
+            lines.Add("edgehide=" + (EdgeHide ? "1" : "0"));
+            lines.Add("trayicon=" + (TrayIcon ? "1" : "0"));
+            lines.Add("sysfirst=" + (SysFirst ? "1" : "0"));
             lines.Add("autoupdate=" + (AutoUpdate ? "1" : "0"));
             lines.Add("updaterepo=" + UpdateRepo);
             lines.Add("updatesource=" + UpdateSource);
@@ -1562,6 +1593,9 @@ namespace ShortcutPanel
 
         // 两个页面标签：0 = 我的（自定义面板），1 = 系统（开始菜单里的应用）
         private static readonly string[] PageTabs = { "我的", "系统" };
+        private static readonly int[] OrderMyFirst = { 0, 1 };
+        private static readonly int[] OrderSysFirst = { 1, 0 };
+        private bool _sysFirst;
         private int _page;
         private int _tabHover = -1;
         private int _tabPressed = -1;
@@ -1571,6 +1605,15 @@ namespace ShortcutPanel
         public event EventHandler CloseClick;
         public event EventHandler PageChanged;
         public bool IsMaximized;
+
+        // 系统页排到最前面时，标签顺序反过来，点击映射也跟着变
+        public bool SysFirst
+        {
+            get { return _sysFirst; }
+            set { if (_sysFirst != value) { _sysFirst = value; Invalidate(); } }
+        }
+
+        private int[] OrderTabs { get { return _sysFirst ? OrderSysFirst : OrderMyFirst; } }
 
         public int Page
         {
@@ -1601,10 +1644,11 @@ namespace ShortcutPanel
         {
             if (y < (Height - TabHeight) / 2 - S(3) || y > (Height + TabHeight) / 2 + S(3)) return -1;
             int left = TabLeft;
-            for (int i = 0; i < PageTabs.Length; i++)
+            int[] ord = OrderTabs;
+            for (int i = 0; i < ord.Length; i++)
             {
                 int l = left + i * (TabWidth + TabGap);
-                if (x >= l && x < l + TabWidth) return i;
+                if (x >= l && x < l + TabWidth) return ord[i];
             }
             return -1;
         }
@@ -1747,12 +1791,14 @@ namespace ShortcutPanel
             }
 
             int tabTop = (Height - TabHeight) / 2;
-            for (int i = 0; i < PageTabs.Length; i++)
+            int[] order = OrderTabs;
+            for (int i = 0; i < order.Length; i++)
             {
+                int pid = order[i];
                 int l = TabLeft + i * (TabWidth + TabGap);
                 Rectangle r = new Rectangle(l, tabTop, TabWidth, TabHeight);
-                bool on = (i == _page);
-                bool hov = (i == _tabHover);
+                bool on = (pid == _page);
+                bool hov = (pid == _tabHover);
 
                 using (GraphicsPath path = DrawUtil.Round(r, TabHeight / 2))
                 {
@@ -1761,13 +1807,13 @@ namespace ShortcutPanel
                         using (SolidBrush b = new SolidBrush(Theme.AccentSoft)) g.FillPath(b, path);
                         using (Pen pen = new Pen(Theme.Accent, 1f)) g.DrawPath(pen, path);
                     }
-                    else if (hov || i == _tabPressed)
+                    else if (hov || pid == _tabPressed)
                     {
                         using (SolidBrush b = new SolidBrush(Theme.HoverBg)) g.FillPath(b, path);
                     }
                 }
 
-                TextRenderer.DrawText(g, PageTabs[i], Font, r, on ? Theme.Accent : Theme.SubText,
+                TextRenderer.DrawText(g, PageTabs[pid], Font, r, on ? Theme.Accent : Theme.SubText,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
 
@@ -2450,7 +2496,7 @@ namespace ShortcutPanel
     internal static class Updater
     {
         // 发版时改这里，并让 GitHub 上的 tag 与它一致（tag 可以带 v 前缀）
-        public const string CurrentVersion = "1.0.2";
+        public const string CurrentVersion = "1.0.3";
 
         // 默认更新仓库，可在 panel.cfg 的 updaterepo= 里改掉，不用重新编译
         public const string DefaultRepo = "ls888a/Launcher";
@@ -3006,9 +3052,24 @@ namespace ShortcutPanel
         private Rectangle _rzStartBounds;
         private bool _closingForRestart;
         private bool _updateChecking;
+        // 命令行 --silent（开机启动）：不弹面板，只驻留托盘
+        internal static bool StartSilent;
 
         private IconTile _dragTile;
         private IconTile _lastLaunchTile;
+
+        // 托盘图标
+        private NotifyIcon _tray;
+
+        // 贴边自动收起
+        private System.Windows.Forms.Timer _edgeTimer;
+        private bool _edgeHidden;          // 现在是不是收成一条了
+        private int _edgeSide;             // -1 左 / 1 右 / -2 上 / 2 下
+        // 收起成细条时被临时藏起来的控件，展开时按原样放回
+        private System.Collections.Generic.List<Control> _stripHidden;
+        private Rectangle _edgeOpenBounds; // 展开时的完整矩形
+        private int _edgeLeaveTick;        // 鼠标离开的时刻，用来做延时收起
+        private bool _edgeSuppress;        // 程序自己在改 Bounds，别当成用户拖窗
         /// 多选时的锚点（Shift 范围选择的起点）
         private IconTile _selAnchor;
         private int _lastLaunchTick;
@@ -3153,6 +3214,7 @@ namespace ShortcutPanel
             // 自定义标题栏（要最后加，Dock 才会排在最上面）
             _titleBar = new TitleBar(_scale, AppIcon.Create().ToBitmap());
             _titleBar.Dock = DockStyle.Top;
+            _titleBar.SysFirst = _cfg.SysFirst;
             _titleBar.Font = new Font("Microsoft YaHei UI", 9f);
             _titleBar.Cursor = Cursors.Default;
             _titleBar.MinClick += delegate { WindowState = FormWindowState.Minimized; };
@@ -3259,6 +3321,303 @@ namespace ShortcutPanel
             ResumeLayout();
         }
 
+        // ---------- 托盘图标 ----------
+        private void SetupTray()
+        {
+            try
+            {
+                _tray = new NotifyIcon();
+                _tray.Icon = AppIcon.Create();
+                _tray.Text = "快捷启动面板";
+                _tray.Visible = _cfg.TrayIcon;
+                _tray.DoubleClick += delegate { ShowPanel(); };
+
+                ContextMenuStrip cm = new ContextMenuStrip();
+                cm.Renderer = new ThemeRenderer();
+                cm.ShowImageMargin = false;
+                cm.Font = new Font("Microsoft YaHei UI", 9f);
+
+                cm.Items.Add("显示面板", null, delegate { ShowPanel(); });
+
+                ToolStripMenuItem edge = new ToolStripMenuItem("贴边自动收起");
+                edge.Checked = _cfg.EdgeHide;
+                edge.Click += delegate
+                {
+                    _cfg.EdgeHide = !_cfg.EdgeHide;
+                    _cfg.Save(_cfgPath);
+                    edge.Checked = _cfg.EdgeHide;
+                    ApplyEdgeHideMode();
+                };
+                cm.Items.Add(edge);
+
+                ToolStripMenuItem boot = new ToolStripMenuItem("开机启动");
+                boot.Checked = AutoStartEnabled();
+                boot.Click += delegate
+                {
+                    bool on = !AutoStartEnabled();
+                    SetAutoStart(on);
+                    _cfg.AutoStart = on;
+                    _cfg.Save(_cfgPath);
+                    boot.Checked = on;
+                };
+                cm.Items.Add(boot);
+
+                ToolStripMenuItem keep = new ToolStripMenuItem("在任务栏通知区域显示");
+                keep.Checked = _cfg.TrayIcon;
+                keep.Click += delegate
+                {
+                    // 取消勾选就把图标收起来（这之后只能从程序界面再打开）
+                    _cfg.TrayIcon = !_cfg.TrayIcon;
+                    _cfg.Save(_cfgPath);
+                    _tray.Visible = _cfg.TrayIcon;
+                    keep.Checked = _cfg.TrayIcon;
+                };
+                cm.Items.Add(keep);
+
+                cm.Items.Add(new ToolStripSeparator());
+                cm.Items.Add("退出", null, delegate { QuitApp(); });
+                _tray.ContextMenuStrip = cm;
+            }
+            catch { }
+        }
+
+        private void ShowPanel()
+        {
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Show();
+            Activate();
+            if (_edgeHidden) ExpandFromEdge();
+        }
+
+        private void QuitApp()
+        {
+            try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; } }
+            catch { }
+            Close();
+        }
+
+        // ---------- 开机启动（HKCU 的 Run 项，不需要管理员） ----------
+        private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        private const string RunName = "Launcher";
+
+        private static string ExePathForRun()
+        {
+            // 开机启动带 --silent：开机时不弹面板，只驻留在托盘
+            return "\"" + Assembly.GetExecutingAssembly().Location + "\" --silent";
+        }
+
+        private static bool AutoStartEnabled()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(RunKey, false))
+                {
+                    if (k == null) return false;
+                    string v = k.GetValue(RunName) as string;
+                    return !string.IsNullOrEmpty(v);
+                }
+            }
+            catch { return false; }
+        }
+
+        private static void SetAutoStart(bool on)
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.CreateSubKey(RunKey))
+                {
+                    if (k == null) return;
+                    if (on) k.SetValue(RunName, ExePathForRun());
+                    else k.DeleteValue(RunName, false);
+                }
+            }
+            catch { }
+        }
+
+        // ---------- 贴边自动收起 ----------
+        private void ApplyEdgeHideMode()
+        {
+            if (_cfg.EdgeHide)
+            {
+                if (_edgeTimer == null)
+                {
+                    _edgeTimer = new System.Windows.Forms.Timer();
+                    _edgeTimer.Interval = 120;
+                    _edgeTimer.Tick += delegate { EdgeTick(); };
+                }
+                _edgeTimer.Start();
+            }
+            else
+            {
+                if (_edgeTimer != null) _edgeTimer.Stop();
+                if (_edgeHidden) ExpandFromEdge();
+            }
+        }
+
+        private void SyncTrayMenu()
+        {
+            if (_tray == null || _tray.ContextMenuStrip == null) return;
+            foreach (ToolStripItem it in _tray.ContextMenuStrip.Items)
+            {
+                ToolStripMenuItem mi = it as ToolStripMenuItem;
+                if (mi == null) continue;
+                if (mi.Text == "贴边自动收起") mi.Checked = _cfg.EdgeHide;
+                else if (mi.Text == "开机启动") mi.Checked = AutoStartEnabled();
+                else if (mi.Text == "在任务栏通知区域显示") mi.Checked = _cfg.TrayIcon;
+            }
+        }
+
+        private void EdgeTick()
+        {
+            try
+            {
+                if (!_cfg.EdgeHide || WindowState != FormWindowState.Normal) return;
+                if (!Visible) return;
+                if (_rzMode != RZ_NONE) return;
+
+                Rectangle wa = Screen.FromControl(this).WorkingArea;
+                Point cur = Cursor.Position;
+
+                if (_edgeHidden)
+                {
+                    // 鼠标碰到这条边的任意位置就滑出来
+                    Rectangle probe;
+                    if (_edgeSide == -1) probe = new Rectangle(wa.Left, wa.Top, S(8), wa.Height);
+                    else if (_edgeSide == 1) probe = new Rectangle(wa.Right - S(8), wa.Top, S(8), wa.Height);
+                    else if (_edgeSide == -2) probe = new Rectangle(wa.Left, wa.Top, wa.Width, S(8));
+                    else probe = new Rectangle(wa.Left, wa.Bottom - S(8), wa.Width, S(8));
+                    probe.Inflate(S(2), S(2));
+                    if (probe.Contains(cur)) ExpandFromEdge();
+                    return;
+                }
+
+                // 已在展开状态且贴着边：鼠标离开一会儿就收
+                bool touchingEdge = (Left <= wa.Left + S(2)) || (Right >= wa.Right - S(2))
+                                 || (Top <= wa.Top + S(2)) || (Bottom >= wa.Bottom - S(2));
+                if (!touchingEdge)
+                {
+                    _edgeLeaveTick = 0;
+                    return;
+                }
+
+                bool inside = Bounds.Contains(cur);
+                if (inside)
+                {
+                    _edgeLeaveTick = 0;
+                }
+                else
+                {
+                    if (_edgeLeaveTick == 0) _edgeLeaveTick = Environment.TickCount;
+                    else if (Environment.TickCount - _edgeLeaveTick > 700) CollapseToEdge();
+                }
+            }
+            catch { }
+        }
+
+        private void CollapseToEdge()
+        {
+            try
+            {
+                Rectangle wa = Screen.FromControl(this).WorkingArea;
+                // 左 / 右 优先，其次 上 / 下
+                if (Left <= wa.Left + S(2)) _edgeSide = -1;
+                else if (Right >= wa.Right - S(2)) _edgeSide = 1;
+                else if (Top <= wa.Top + S(2)) _edgeSide = -2;
+                else if (Bottom >= wa.Bottom - S(2)) _edgeSide = 2;
+                else return;
+
+                _edgeOpenBounds = Bounds;
+                _edgeHidden = true;
+                _edgeSuppress = true;
+                int g = S(3);
+                // 收成一条时不能有最小尺寸限制，也别裁圆角（窄条会被圆角吃光）
+                MinimumSize = Size.Empty;
+                if (Region != null) { Region old = Region; Region = null; old.Dispose(); }
+
+                // 界面整块收起来，只留一条纯色细线；否则被压扁的控件会挤成一个小胶囊
+                _stripHidden = new System.Collections.Generic.List<Control>();
+                foreach (Control c in Controls)
+                {
+                    if (c.Visible) { _stripHidden.Add(c); c.Visible = false; }
+                }
+                BackColor = Color.Black;
+
+                Rectangle b = Bounds;
+                if (_edgeSide == -1 || _edgeSide == 1)
+                {
+                    // 竖条：细，长度跟着窗口整条边
+                    int x = (_edgeSide < 0) ? wa.Left : wa.Right - g;
+                    Bounds = new Rectangle(x, b.Top, g, b.Height);
+                }
+                else
+                {
+                    int y = (_edgeSide < 0) ? wa.Top : wa.Bottom - g;
+                    Bounds = new Rectangle(b.Left, y, b.Width, g);
+                }
+                Invalidate();
+
+                // 系统圆角（DWMWCP_ROUND）会把这条 3px 细条的两端和上下边裁掉，
+                // 看起来就是发虚的圆头胶囊；收成一条时必须关掉圆角
+                try
+                {
+                    int noRound = 1;   // DWMWCP_DONOTROUND
+                    DwmSetWindowAttribute(Handle, 33, ref noRound, 4);
+                }
+                catch { }
+                try { Update(); } catch { }
+
+                // 细条浮在所有窗口之上
+                try { TopMost = true; } catch { }
+            }
+            catch (Exception) { _edgeHidden = false; }
+            finally { _edgeSuppress = false; }
+        }
+
+        private void ExpandFromEdge()
+        {
+            try
+            {
+                if (!_edgeHidden) return;
+                _edgeHidden = false;
+                _edgeLeaveTick = 0;
+                _edgeSuppress = true;
+                Rectangle r = _edgeOpenBounds;
+                if (r.Width < S(200) || r.Height < S(200))
+                {
+                    Rectangle wa = Screen.FromControl(this).WorkingArea;
+                    r = new Rectangle(wa.Left, wa.Top + S(80), Math.Min(S(600), wa.Width), Math.Min(S(680), wa.Height));
+                }
+                Rectangle wa2 = Screen.FromControl(this).WorkingArea;
+                if (_edgeSide == -1) r.X = wa2.Left;
+                else if (_edgeSide == 1) r.X = wa2.Right - r.Width;
+                else if (_edgeSide == -2) r.Y = wa2.Top;
+                else r.Y = wa2.Bottom - r.Height;
+                MinimumSize = new Size(S(340), S(300));
+                Bounds = r;
+
+                // 恢复界面
+                BackColor = Theme.Bg;
+                if (_stripHidden != null)
+                {
+                    foreach (Control c in _stripHidden) c.Visible = true;
+                    _stripHidden = null;
+                }
+                PerformLayout();
+                LayoutHeader();
+
+                try { TopMost = false; } catch { }
+                try
+                {
+                    int round = 2;   // 展开后恢复系统圆角
+                    DwmSetWindowAttribute(Handle, 33, ref round, 4);
+                }
+                catch { }
+                ApplyRoundRegion();
+            }
+            catch { _edgeHidden = false; }
+            finally { _edgeSuppress = false; }
+        }
+
         private bool IsRememberPos()
         {
             string p = _cfg.StartPos;
@@ -3279,6 +3638,29 @@ namespace ShortcutPanel
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
 
             ApplyInitialPlacement();
+
+            // 系统页排第一时，开机直接落在系统页
+            if (_cfg.SysFirst && _page != 1) SwitchPage(1);
+
+            // 托盘图标 + 开机启动同步 + 贴边收起
+            SetupTray();
+            try
+            {
+                // 配置里开着但注册表没写（比如程序挪了位置），补上；关着就不去动注册表
+                if (_cfg.AutoStart && !AutoStartEnabled()) SetAutoStart(true);
+            }
+            catch { }
+            ApplyEdgeHideMode();
+
+            // 开机启动（--silent）：有托盘图标就悄悄躲在托盘里，不弹面板
+            if (StartSilent)
+            {
+                StartSilent = false;
+                if (_cfg.TrayIcon)
+                {
+                    Hide();
+                }
+            }
         }
 
         private void SyncMaximizedState()
@@ -5428,8 +5810,67 @@ namespace ShortcutPanel
             AddThemeItem(themeItem, "跟随系统", "system");
             cm.Items.Add(themeItem);
 
+            // 贴边收起 / 开机启动 / 托盘
+            ToolStripMenuItem edgeItem = new ToolStripMenuItem("贴边自动收起");
+            edgeItem.Checked = _cfg.EdgeHide;
+            edgeItem.Click += delegate
+            {
+                _cfg.EdgeHide = !_cfg.EdgeHide;
+                _cfg.Save(_cfgPath);
+                edgeItem.Checked = _cfg.EdgeHide;
+                ApplyEdgeHideMode();
+                SyncTrayMenu();
+            };
+            cm.Items.Add(edgeItem);
+
+            ToolStripMenuItem bootItem = new ToolStripMenuItem("开机启动");
+            bootItem.Checked = AutoStartEnabled();
+            bootItem.Click += delegate
+            {
+                bool on = !AutoStartEnabled();
+                SetAutoStart(on);
+                _cfg.AutoStart = on;
+                _cfg.Save(_cfgPath);
+                bootItem.Checked = on;
+                SyncTrayMenu();
+            };
+            cm.Items.Add(bootItem);
+
+            ToolStripMenuItem trayItem = new ToolStripMenuItem("在任务栏通知区域显示");
+            trayItem.Checked = _cfg.TrayIcon;
+            trayItem.Click += delegate
+            {
+                _cfg.TrayIcon = !_cfg.TrayIcon;
+                _cfg.Save(_cfgPath);
+                trayItem.Checked = _cfg.TrayIcon;
+                if (_tray != null)
+                {
+                    _tray.Visible = _cfg.TrayIcon;
+                    // 新图标常常被系统塞进 ^ 折叠区，提醒一下免得以为没生效
+                    if (_cfg.TrayIcon)
+                        try { _tray.ShowBalloonTip(4000, "快捷启动面板", "已在任务栏通知区域显示。如果没看到，点任务栏右下角的 ^ 找一下，也可以把它拖到任务栏上。", ToolTipIcon.Info); }
+                        catch { }
+                }
+            };
+            cm.Items.Add(trayItem);
+
+            ToolStripMenuItem sysFirstItem = new ToolStripMenuItem("系统页排在第一页");
+            sysFirstItem.Checked = _cfg.SysFirst;
+            sysFirstItem.Click += delegate
+            {
+                _cfg.SysFirst = !_cfg.SysFirst;
+                _cfg.Save(_cfgPath);
+                sysFirstItem.Checked = _cfg.SysFirst;
+                if (_titleBar != null)
+                {
+                    _titleBar.SysFirst = _cfg.SysFirst;
+                    _titleBar.Invalidate();
+                }
+            };
+            cm.Items.Add(sysFirstItem);
+
             cm.Items.Add(new ToolStripSeparator());
-            cm.Items.Add("退出", null, delegate { Close(); });
+            cm.Items.Add("退出", null, delegate { QuitApp(); });
 
             FinishMenu(cm);
             cm.Show(_btnMore, new Point(0, _btnMore.Height + 4));
@@ -5698,6 +6139,7 @@ namespace ShortcutPanel
         {
             try
             {
+                if (_edgeHidden) return;   // 贴边收起时是一条窄条，不裁圆角
                 if (WindowState == FormWindowState.Maximized)
                 {
                     if (Region != null) { Region old = Region; Region = null; old.Dispose(); }
@@ -5737,7 +6179,10 @@ namespace ShortcutPanel
         {
             try
             {
-                _cfg.Bounds = (WindowState == FormWindowState.Normal) ? Bounds : RestoreBounds;
+                Rectangle save = _edgeHidden ? _edgeOpenBounds
+                    : ((WindowState == FormWindowState.Normal) ? Bounds : RestoreBounds);
+                if (save.Width < S(200) || save.Height < S(200)) return;
+                _cfg.Bounds = save;
                 _cfg.Save(_cfgPath);
             }
             catch { }
@@ -5745,8 +6190,14 @@ namespace ShortcutPanel
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
-            _cfg.Bounds = (WindowState == FormWindowState.Normal) ? Bounds : RestoreBounds;
+            // 贴边收起时窗口只是 6px 宽的窄条，别把这个尺寸存进配置
+            Rectangle save = _edgeHidden ? _edgeOpenBounds
+                : ((WindowState == FormWindowState.Normal) ? Bounds : RestoreBounds);
+            if (save.Width >= S(200) && save.Height >= S(200)) _cfg.Bounds = save;
             _cfg.Save(_cfgPath);
+
+            try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; } } catch { }
+            try { if (_edgeTimer != null) { _edgeTimer.Stop(); _edgeTimer.Dispose(); _edgeTimer = null; } } catch { }
 
             // 关之前把图标缓存同步写一次，保证下次打开是热的
             try { if (_iconStore.Count > 0) SaveIconStore(true); } catch { }
@@ -5787,6 +6238,9 @@ namespace ShortcutPanel
                 RunCheckUpdateCommand();
                 return;
             }
+            // 开机启动用 --silent：不弹面板，只在托盘待着（没开托盘图标时照常显示窗口）
+            for (int i = 1; i < argv.Length; i++)
+                if (string.Equals(argv[i], "--silent", StringComparison.OrdinalIgnoreCase)) MainForm.StartSilent = true;
 
             Application.Run(new MainForm());
         }
