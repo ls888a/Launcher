@@ -23,7 +23,7 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Launcher")]
 [assembly: AssemblyCompany("LS Studio")]
 [assembly: AssemblyCopyright("LS Studio Copyright © 2026")]
-[assembly: AssemblyFileVersion("1.0.6.0")]
+[assembly: AssemblyFileVersion("1.0.7.0")]
 [assembly: AssemblyVersion("1.0.3.0")]
 [assembly: NeutralResourcesLanguage("zh-CN")]
 [assembly: ComVisible(false)]
@@ -959,7 +959,7 @@ namespace ShortcutPanel
         // 开机自动启动（写 HKCU 的 Run 项）
         public bool AutoStart = false;
         // 贴边自动收起：拖到屏幕左右边缘时缩成一条，鼠标碰到再滑出来
-        public bool EdgeHide = false;
+        public bool EdgeHide = true;
         // 在任务栏通知区域（托盘）显示图标
         public bool TrayIcon = true;
 
@@ -1599,6 +1599,51 @@ namespace ShortcutPanel
         private int _pressed = -1;
         private int _btnW;
 
+        // 右上角最小化按钮左边的更新提示（有没有新版本）
+        private string _badge = "";
+        private bool _badgeHot;
+        private bool _badgeHover;
+        private bool _badgePressed;
+        public event EventHandler BadgeClick;
+
+        public string BadgeText
+        {
+            get { return _badge; }
+            set
+            {
+                string v = (value ?? "").Trim();
+                if (_badge == v) return;
+                _badge = v;
+                _badgeHover = false;
+                _badgePressed = false;
+                Invalidate();
+            }
+        }
+
+        public bool BadgeHot
+        {
+            get { return _badgeHot; }
+            set { if (_badgeHot != value) { _badgeHot = value; Invalidate(); } }
+        }
+
+        private Rectangle BadgeRect()
+        {
+            if (_badge.Length == 0) return Rectangle.Empty;
+            int h = S(22);
+            Size sz = TextRenderer.MeasureText(_badge, Font);
+            int w = sz.Width + S(16);
+            int right = Width - (_showChrome ? _btnW * 3 : 0) - S(8);
+            int left = right - w;
+            if (left < S(4)) return Rectangle.Empty;
+            return new Rectangle(left, (Height - h) / 2, w, h);
+        }
+
+        private bool HitBadge(Point p)
+        {
+            Rectangle r = BadgeRect();
+            return !r.IsEmpty && r.Contains(p);
+        }
+
         // 两个页面标签：0 = 我的（自定义面板），1 = 系统（开始菜单里的应用）
         private static readonly string[] PageTabs = { "我的", "系统" };
         private static readonly int[] OrderMyFirst = { 0, 1 };
@@ -1677,6 +1722,14 @@ namespace ShortcutPanel
             int b = HitButton(e.X);
             if (b != _hover) { _hover = b; Invalidate(); }
 
+            bool bh = _badgeHot && HitBadge(e.Location);
+            if (bh != _badgeHover)
+            {
+                _badgeHover = bh;
+                Cursor = bh ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+
             int tab = _dragging ? -1 : HitTab(e.X, e.Y);
             if (tab != _tabHover) { _tabHover = tab; Invalidate(); }
 
@@ -1718,6 +1771,7 @@ namespace ShortcutPanel
         {
             if (_hover != -1) { _hover = -1; Invalidate(); }
             if (_tabHover != -1) { _tabHover = -1; Invalidate(); }
+            if (_badgeHover) { _badgeHover = false; Cursor = Cursors.Default; Invalidate(); }
             base.OnMouseLeave(e);
         }
 
@@ -1727,6 +1781,9 @@ namespace ShortcutPanel
 
             int b = HitButton(e.X);
             if (b >= 0) { _pressed = b; Invalidate(); return; }
+
+            // 更新提示：按下不拖动窗口，松手才触发
+            if (_badgeHot && HitBadge(e.Location)) { _badgePressed = true; Invalidate(); return; }
 
             // 标签按下去只点亮，松手时才真的切页面（跟普通按钮一致）
             int tab = HitTab(e.X, e.Y);
@@ -1755,10 +1812,21 @@ namespace ShortcutPanel
             int p = _pressed;
             _pressed = -1;
 
+            bool bp = _badgePressed;
+            _badgePressed = false;
+            bool badgeHit = _badgeHot && HitBadge(e.Location);
+
             int tab = HitTab(e.X, e.Y);
             int tp = _tabPressed;
             _tabPressed = -1;
             Invalidate();
+
+            if (bp && badgeHit && BadgeClick != null)
+            {
+                BadgeClick(this, EventArgs.Empty);
+                base.OnMouseUp(e);
+                return;
+            }
 
             if (tp >= 0 && tp == tab && PageChanged != null)
             {
@@ -1778,7 +1846,7 @@ namespace ShortcutPanel
         protected override void OnDoubleClick(EventArgs e)
         {
             Point pt = PointToClient(Cursor.Position);
-            if (HitButton(pt.X) < 0 && MaxClick != null) MaxClick(this, EventArgs.Empty);
+            if (HitButton(pt.X) < 0 && !HitBadge(pt) && MaxClick != null) MaxClick(this, EventArgs.Empty);
             base.OnDoubleClick(e);
         }
 
@@ -1848,6 +1916,29 @@ namespace ShortcutPanel
                     Color fg = (i == 2 && (hov || prs)) ? Color.White : Theme.Text;
                     DrawGlyph(g, i, bx, fg);
                 }
+            }
+
+            // 最小化按钮左边：更新提示（有新版本时可点）
+            Rectangle br = BadgeRect();
+            if (!br.IsEmpty)
+            {
+                using (GraphicsPath path = DrawUtil.Round(br, br.Height / 2))
+                {
+                    if (_badgeHot)
+                    {
+                        Color fill = (_badgeHover || _badgePressed) ? Theme.Accent : Theme.AccentSoft;
+                        using (SolidBrush b = new SolidBrush(fill)) g.FillPath(b, path);
+                        using (Pen pen = new Pen(Theme.Accent, 1f)) g.DrawPath(pen, path);
+                    }
+                    else if (_badgeHover)
+                    {
+                        using (SolidBrush b = new SolidBrush(Theme.HoverBg)) g.FillPath(b, path);
+                    }
+                }
+
+                Color fg2 = _badgeHot ? ((_badgeHover || _badgePressed) ? Color.White : Theme.Accent) : Theme.SubText;
+                TextRenderer.DrawText(g, _badge, Font, br, fg2,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
 
             // 底部分隔线，和下面的头部连成一体
@@ -2508,7 +2599,7 @@ namespace ShortcutPanel
     internal static class Updater
     {
         // 发版时改这里，并让 GitHub 上的 tag 与它一致（tag 可以带 v 前缀）
-        public const string CurrentVersion = "1.0.6";
+        public const string CurrentVersion = "1.0.7";
 
         // 默认更新仓库，可在 panel.cfg 的 updaterepo= 里改掉，不用重新编译
         public const string DefaultRepo = "ls888a/Launcher";
@@ -3066,6 +3157,7 @@ namespace ShortcutPanel
         // 只有托盘里的「退出」才真的结束进程，其余关闭动作都是收起
         private bool _reallyQuit;
         private bool _updateChecking;
+        private Updater.UpdateInfo _pendingUpdate;   // 查到的、还没装的新版本
         // 命令行 --silent（开机启动）：不弹面板，只驻留托盘
         internal static bool StartSilent;
 
@@ -3241,6 +3333,7 @@ namespace ShortcutPanel
             _titleBar.SysFirst = _cfg.SysFirst;
             _titleBar.Font = new Font("Microsoft YaHei UI", 9f);
             _titleBar.Cursor = Cursors.Default;
+            _titleBar.BadgeClick += delegate { OnUpdateBadgeClick(); };
             _titleBar.MinClick += delegate
             {
                 // 任务栏没有按钮了，最小化等于“消失”：开着贴边收起就收成一条线，否则才真最小化
@@ -4864,11 +4957,11 @@ namespace ShortcutPanel
         {
             System.Threading.ThreadPool.QueueUserWorkItem(delegate { CheckBrokenWorker(); });
 
-            // 启动 6 秒后再去问 GitHub，先把界面让给用户
+            // 启动 2 秒后就去问 GitHub：查到就只在标题栏右上角点亮提示，不弹窗
             if (_cfg.AutoUpdate)
             {
                 System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
-                t.Interval = 6000;
+                t.Interval = 2000;
                 t.Tick += delegate
                 {
                     t.Stop();
@@ -6075,6 +6168,8 @@ namespace ShortcutPanel
             string source = _cfg.UpdateSource;
             string api = _cfg.UpdateApi;
 
+            SetUpdateBadge("检查更新中…", false);
+
             System.Threading.Thread th = new System.Threading.Thread(delegate()
             {
                 Updater.UpdateInfo info = Updater.Check(repo, source, api);
@@ -6092,10 +6187,35 @@ namespace ShortcutPanel
             th.Start();
         }
 
+        // 标题栏右侧那个小提示：有空字符串就隐藏
+        private void SetUpdateBadge(string text, bool hot)
+        {
+            if (_titleBar == null || _titleBar.IsDisposed) return;
+            try
+            {
+                _titleBar.BadgeHot = hot;
+                _titleBar.BadgeText = text;
+            }
+            catch { }
+        }
+
+        // 点标题栏的提示：有新版本就走确认，没有就再查一次
+        private void OnUpdateBadgeClick()
+        {
+            Updater.UpdateInfo info = _pendingUpdate;
+            if (info != null && Updater.CompareVersion(info.Version, Updater.CurrentVersion) > 0)
+            {
+                PromptUpdate(info);
+                return;
+            }
+            CheckForUpdate(false);
+        }
+
         private void OnUpdateChecked(Updater.UpdateInfo info, bool silent)
         {
             if (!info.Ok)
             {
+                SetUpdateBadge("", false);
                 if (!silent)
                     MessageBox.Show(this, info.Error, "检查更新", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
@@ -6104,6 +6224,8 @@ namespace ShortcutPanel
             int cmp = Updater.CompareVersion(info.Version, Updater.CurrentVersion);
             if (cmp <= 0)
             {
+                _pendingUpdate = null;
+                SetUpdateBadge("已是最新 v" + Updater.CurrentVersion, false);
                 if (!silent)
                     MessageBox.Show(this, cmp == 0
                         ? "已经是最新版本（v" + Updater.CurrentVersion + "）。"
@@ -6112,11 +6234,17 @@ namespace ShortcutPanel
                 return;
             }
 
-            // 自动检查时，用户说过"以后再说"的版本就安静跳过
-            if (silent && string.Equals(Updater.Normalize(_cfg.SkipUpdate), info.Version,
-                                        StringComparison.OrdinalIgnoreCase))
-                return;
+            // 只留一个可点的提示，不再弹窗打断（"以后再说"过的版本也照样提示，
+            // 点一下才会问要不要装）
+            _pendingUpdate = info;
+            SetUpdateBadge("发现 v" + info.Version + "，点此更新", true);
 
+            if (silent) return;
+            PromptUpdate(info);
+        }
+
+        private void PromptUpdate(Updater.UpdateInfo info)
+        {
             string msg = "发现新版本 v" + info.Version + "（当前 v" + Updater.CurrentVersion + "）";
             if (info.Title.Length > 0 && !string.Equals(Updater.Normalize(info.Title), info.Version, StringComparison.OrdinalIgnoreCase))
                 msg += "\r\n" + info.Title;
