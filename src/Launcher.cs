@@ -23,7 +23,7 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Launcher")]
 [assembly: AssemblyCompany("LS Studio")]
 [assembly: AssemblyCopyright("LS Studio Copyright © 2026")]
-[assembly: AssemblyFileVersion("1.0.4.0")]
+[assembly: AssemblyFileVersion("1.0.5.0")]
 [assembly: AssemblyVersion("1.0.3.0")]
 [assembly: NeutralResourcesLanguage("zh-CN")]
 [assembly: ComVisible(false)]
@@ -2502,7 +2502,7 @@ namespace ShortcutPanel
     internal static class Updater
     {
         // 发版时改这里，并让 GitHub 上的 tag 与它一致（tag 可以带 v 前缀）
-        public const string CurrentVersion = "1.0.4";
+        public const string CurrentVersion = "1.0.5";
 
         // 默认更新仓库，可在 panel.cfg 的 updaterepo= 里改掉，不用重新编译
         public const string DefaultRepo = "ls888a/Launcher";
@@ -3084,6 +3084,7 @@ namespace ShortcutPanel
         private bool _edgeAnimating;
         private Rectangle _animFrom, _animTo;
         private int _animTick;
+        private int _animStartTick;
         private bool _animExpand;
         /// 多选时的锚点（Shift 范围选择的起点）
         private IconTile _selAnchor;
@@ -3531,7 +3532,20 @@ namespace ShortcutPanel
                 if (!_cfg.EdgeHide || WindowState != FormWindowState.Normal) return;
                 if (!Visible) return;
                 if (_rzMode != RZ_NONE) return;
-                if (_edgeAnimating) return;
+                if (_edgeAnimating)
+                {
+                    // 动画定时器意外停了、或者卡太久，就直接收尾，别把界面留在半路
+                    bool stalled = _edgeAnim == null || !_edgeAnim.Enabled
+                                   || Environment.TickCount - _animStartTick > 1200;
+                    if (stalled)
+                    {
+                        try { if (_edgeAnim != null) _edgeAnim.Stop(); } catch { }
+                        _edgeAnimating = false;
+                        if (_animTo.Width > 0 && _animTo.Height > 0) Bounds = _animTo;
+                        FinishEdgeAnim();
+                    }
+                    return;
+                }
                 IdleTrimTick();
 
                 Rectangle wa = Screen.FromControl(this).WorkingArea;
@@ -3540,11 +3554,19 @@ namespace ShortcutPanel
                 if (_edgeHidden)
                 {
                     // 只在收起的那条线附近唤出：整条屏幕边都算会更烦人（任务栏一带乱开）
-                    Rectangle probe = Bounds;
-                    if (_edgeSide == -1 || _edgeSide == 1) probe.Inflate(S(8), S(2));
-                    else probe.Inflate(S(2), S(8));
-                    if (probe.Contains(cur)) ExpandFromEdge();
+                    if (WakeZone().Contains(cur)) ExpandFromEdge();
                     return;
+                }
+
+                // 自愈：万一动画被打断，界面被留在「全黑 + 控件全藏」的状态，这里放出来
+                if (_stripHidden != null)
+                {
+                    foreach (Control c in _stripHidden) c.Visible = true;
+                    _stripHidden = null;
+                    BackColor = Theme.Bg;
+                    try { PerformLayout(); LayoutHeader(); } catch { }
+                    try { ApplyRoundRegion(); } catch { }
+                    Invalidate();
                 }
 
                 // 已在展开状态且贴着边：鼠标离开一会儿就收
@@ -3556,7 +3578,9 @@ namespace ShortcutPanel
                     return;
                 }
 
-                bool inside = Bounds.Contains(cur);
+                // 面板里、或者就停在贴边那条细线（唤出区）上都算「没离开」：
+                // 否则鼠标压在边缘上会来回触发"展开→立刻收起→又展开"
+                bool inside = Bounds.Contains(cur) || StayZone().Contains(cur);
                 if (inside)
                 {
                     _edgeArmed = true;      // 鼠标进过面板，之后离开才自动收起
@@ -3565,10 +3589,66 @@ namespace ShortcutPanel
                 else
                 {
                     if (_edgeLeaveTick == 0) _edgeLeaveTick = Environment.TickCount;
-                    else if (_edgeArmed && Environment.TickCount - _edgeLeaveTick > 150) CollapseToEdge();
+                    else if (_edgeArmed && Environment.TickCount - _edgeLeaveTick > 220) CollapseToEdge();
                 }
             }
             catch { }
+        }
+
+        // 当前贴的是哪条边（0 = 没贴边）
+        private int CurrentEdgeSide()
+        {
+            if (_edgeSide != 0) return _edgeSide;
+            try
+            {
+                Rectangle wa = Screen.FromControl(this).WorkingArea;
+                if (Left <= wa.Left + S(2)) return -1;
+                if (Right >= wa.Right - S(2)) return 1;
+                if (Top <= wa.Top + S(2)) return -2;
+                if (Bottom >= wa.Bottom - S(2)) return 2;
+            }
+            catch { }
+            return 0;
+        }
+
+        // 收起时那条细线的矩形
+        private Rectangle StripRect()
+        {
+            int side = CurrentEdgeSide();
+            if (side == 0) return Rectangle.Empty;
+            try
+            {
+                Rectangle wa = Screen.FromControl(this).WorkingArea;
+                int g = S(3);
+                Rectangle ob = _edgeOpenBounds;
+                if (ob.Width < S(200) || ob.Height < S(200)) ob = Bounds;
+                if (side == -1) return new Rectangle(wa.Left, ob.Top, g, ob.Height);
+                if (side == 1) return new Rectangle(wa.Right - g, ob.Top, g, ob.Height);
+                if (side == -2) return new Rectangle(ob.Left, wa.Top, ob.Width, g);
+                return new Rectangle(ob.Left, wa.Bottom - g, ob.Width, g);
+            }
+            catch { return Rectangle.Empty; }
+        }
+
+        // 唤出区：贴着细条才算，鼠标蹭到才展开
+        private Rectangle WakeZone()
+        {
+            Rectangle s = StripRect();
+            if (s == Rectangle.Empty) return Rectangle.Empty;
+            if (_edgeSide == -1 || _edgeSide == 1) s.Inflate(S(5), S(3));
+            else s.Inflate(S(3), S(5));
+            return s;
+        }
+
+        // 保持区：比唤出区大得多。鼠标停在细条外侧那圈（比如任务栏一带）也算「还在用」，
+        // 不自动收起 —— 否则贴着边缘时会出现展开→收起→又展开的来回抖动
+        private Rectangle StayZone()
+        {
+            Rectangle s = StripRect();
+            if (s == Rectangle.Empty) return Rectangle.Empty;
+            if (_edgeSide == -1 || _edgeSide == 1) s.Inflate(S(26), S(6));
+            else s.Inflate(S(6), S(26));
+            return s;
         }
 
         private void CollapseToEdge()
@@ -3653,6 +3733,7 @@ namespace ShortcutPanel
                 _edgeAnim.Tick += delegate { EdgeAnimTick(); };
             }
             _edgeAnimating = true;
+            _animStartTick = Environment.TickCount;
             _edgeAnim.Start();
         }
 
@@ -3692,36 +3773,55 @@ namespace ShortcutPanel
 
         private void FinishEdgeAnim()
         {
-            if (!_animExpand)
+            try
             {
-                // 收好了：只剩一条纯黑细线
-                BackColor = Color.Black;
-                try { TopMost = true; } catch { }
-                Invalidate();
-                try { Update(); } catch { }
-                ScheduleTrim();
-            }
-            else
-            {
-                // 展开了：把界面放回来
-                BackColor = Theme.Bg;
-                if (_stripHidden != null)
+                if (!_animExpand)
                 {
-                    foreach (Control c in _stripHidden) c.Visible = true;
-                    _stripHidden = null;
+                    // 收好了：只剩一条纯黑细线
+                    BackColor = Color.Black;
+                    try { TopMost = true; } catch { }
+                    Invalidate();
+                    try { Update(); } catch { }
+                    ScheduleTrim();
                 }
-                MinimumSize = new Size(S(340), S(300));
-                PerformLayout();
-                LayoutHeader();
-                try { TopMost = false; } catch { }
+                else
+                {
+                    // 展开了：把界面放回来（万一某一步抛异常，也必须保证控件重新可见）
+                    BackColor = Theme.Bg;
+                    if (_stripHidden != null)
+                    {
+                        foreach (Control c in _stripHidden) c.Visible = true;
+                        _stripHidden = null;
+                    }
+                    MinimumSize = new Size(S(340), S(300));
+                    try { PerformLayout(); } catch { }
+                    try { LayoutHeader(); } catch { }
+                    try { TopMost = false; } catch { }
+                    try
+                    {
+                        int round = 2;   // 展开后恢复系统圆角
+                        DwmSetWindowAttribute(Handle, 33, ref round, 4);
+                    }
+                    catch { }
+                    try { ApplyRoundRegion(); } catch { }
+                    Invalidate();
+                }
+            }
+            catch
+            {
+                // 兜底：绝不能把界面留在"全黑 + 控件藏起来"的状态
                 try
                 {
-                    int round = 2;   // 展开后恢复系统圆角
-                    DwmSetWindowAttribute(Handle, 33, ref round, 4);
+                    BackColor = Theme.Bg;
+                    if (_stripHidden != null)
+                    {
+                        foreach (Control c in _stripHidden) c.Visible = true;
+                        _stripHidden = null;
+                    }
+                    MinimumSize = new Size(S(340), S(300));
+                    Invalidate();
                 }
                 catch { }
-                ApplyRoundRegion();
-                Invalidate();
             }
         }
 
@@ -6847,6 +6947,9 @@ private static System.Threading.Mutex SingleMutex;
         }
     }
 }
+
+
+
 
 
 
