@@ -23,7 +23,7 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Launcher")]
 [assembly: AssemblyCompany("LS Studio")]
 [assembly: AssemblyCopyright("LS Studio Copyright © 2026")]
-[assembly: AssemblyFileVersion("1.0.7.0")]
+[assembly: AssemblyFileVersion("1.0.8.0")]
 [assembly: AssemblyVersion("1.0.3.0")]
 [assembly: NeutralResourcesLanguage("zh-CN")]
 [assembly: ComVisible(false)]
@@ -978,11 +978,31 @@ namespace ShortcutPanel
         // 用户点过"以后再说"的版本，静默检查时不再提示
         public string SkipUpdate = "";
 
-        public static readonly string[] DefaultGroups = { "聊天", "通讯", "编程", "网络", "影音", "工具", "其他" };
+        public static readonly string[] DefaultGroups = { "聊天", "AI", "编程", "下载", "通讯", "网络", "系统", "办公", "设计", "影音", "工具", "其他" };
+
+        // 历史版本的默认分类，读到这些就自动换成新的（用户自己加过的分类不动）
+        private static readonly string[][] OldDefaultGroups = {
+            new string[] { "聊天", "通讯", "编程", "网络", "影音", "工具", "其他" },
+            new string[] { "聊天", "AI", "编程", "下载", "通讯", "网络", "系统", "办公", "影音", "工具", "其他" }
+        };
 
         public void EnsureGroups()
         {
-            if (Groups.Count == 0) Groups.AddRange(DefaultGroups);
+            if (Groups.Count == 0) { Groups.AddRange(DefaultGroups); return; }
+            foreach (string[] old in OldDefaultGroups)
+            {
+                if (Groups.Count != old.Length || !SameList(Groups, old)) continue;
+                Groups.Clear();
+                Groups.AddRange(DefaultGroups);
+                return;
+            }
+        }
+
+        private static bool SameList(List<string> a, string[] b)
+        {
+            for (int i = 0; i < b.Length; i++)
+                if (!string.Equals((a[i] ?? "").Trim(), b[i], StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
         }
 
         public void AddGroup(string name)
@@ -1302,23 +1322,56 @@ namespace ShortcutPanel
         {
             string s = (fileName ?? "").ToLowerInvariant();
 
-            if (Hit(s, "qq", "wechat", "微信", "豆包", "doubao", "dingtalk", "钉钉", "telegram",
-                       "discord", "whatsapp", "飞书", "lark", "skype", "yy", "聊天")) return "聊天";
+            if (Hit(s, "qq", "wechat", "weixin", "微信", "dingtalk", "钉钉", "telegram",
+                       "discord", "whatsapp", "飞书", "lark", "skype", "yy", "聊天",
+                       "会议", "meeting", "zoom", "kook")) return "聊天";
+
+            // AI 助手/模型相关
+            if (Hit(s, "豆包", "doubao", "chatgpt", "gpt", "copilot", "claude", "gemini",
+                       "kimi", "通义", "文心", "元宝", "ollama", "comfyui", "midjourney",
+                       "stable-diffusion", "sd-webui", "chatbox", "lmstudio", "大模型", "智能体")) return "AI";
+
+            if (Hit(s, "code", "编程", "winhex", "hex", "block", "harness",
+                       "git", "python", "idea", "pycharm", "sublime", "dev_", "notepad", "navicat",
+                       "xshell", "putty", "studio", "编译器", "opencode", "串口调试助手")) return "编程";
+
+            // 下载 / 网盘
+            if (Hit(s, "迅雷", "thunder", "idm", "夸克", "网盘", "云盘", "115网盘", "天翼云",
+                       "motrix", "aria2", "qbittorrent", "utorrent", "比特彗星", "bitcomet",
+                       "下载", "磁力", "种子", "netdisk")) return "下载";
 
             if (Hit(s, "远程", "mstsc", "手机助手", "向日葵", "teamviewer", "anydesk", "易共享",
-                       "蓝牙", "bluetooth", "串口", "投屏")) return "通讯";
+                       "蓝牙", "bluetooth", "串口", "serial", "投屏")) return "通讯";
 
-            if (Hit(s, "code", "编程", "winhex", "hex", "block", "deepseek", "harness",
-                       "git", "python", "idea", "pycharm", "sublime", "dev_", "notepad", "navicat",
-                       "xshell", "putty", "studio", "编译器")) return "编程";
+            if (Hit(s, "wireshark", "tp-link", "tplink", "网络", "网速", "ping", "路由", "抓包",
+                       "vpn", "fiddler", "代理", "加速器", "浏览器", "chrome", "firefox", "edge")) return "网络";
 
-            if (Hit(s, "wireshark", "tp-link", "tplink", "网络", "网速", "ping", "路由", "抓包")) return "网络";
+            // Windows 系统维护：设置、控制面板、优化、驱动、磁盘、固件
+            if (Hit(s, "windows", "win11", "win10", "win7", "轻松设置", "winhance", "优化",
+                       "驱动", "固件", "磁盘", "分区", "dism", "注册表", "regworkshop", "设备管理",
+                       "控制面板", "control panel", "系统", "修复", "引导", "rufus", "wintool",
+                       "程序和功能", "服务", "计算机管理", "命令提示符", "cmd", "powershell",
+                       "声音", "关机", "重启", "注销", "用户账户", "运行", "任务管理器",
+                       "组策略", "火绒", "安全", "杀毒")) return "系统";
+
+            if (Hit(s, "office", "word", "excel", "powerpoint", "ppt", "wps", "pdf", "notion",
+                       "印象笔记", "思维导图", "xmind", "有道", "翻译", "文档", "表格", "onenote",
+                       "markitdown", "workbuddy")) return "办公";
+
+            // CAD / EDA / 图像设计
+            if (Hit(s, "photoshop", "photo", "corel", "cad", "altium", "protel", "proe", "pro/e",
+                       "solidworks", "edrawmax", "绘图", "图形", "设计", "图像", "illustrator",
+                       "figma", "eda", "三维", "3d")) return "设计";
 
             if (Hit(s, "优酷", "影视", "爱奇艺", "腾讯视频", "网易云", "音乐", "player", "vlc",
-                       "漫剧", "bilibili", "哔哩", "视频")) return "影音";
+                       "漫剧", "动漫", "bilibili", "哔哩", "视频", "potplayer", "播放器",
+                       "剪映", "jianying", "剪辑", "audition", "aimp", "kwmusic", "mp3",
+                       "foobar", "音频", "audio")) return "影音";
 
-            if (Hit(s, "迅雷", "夸克", "clean", "清理", "管家", "geek", "卸载", "驱动", "精灵",
-                       "升级", "图件", "wsapp", "测试", "工具", "压缩", "解压")) return "工具";
+            if (Hit(s, "clean", "清理", "管家", "geek", "卸载", "精灵", "升级", "图件", "wsapp",
+                       "测试", "工具", "压缩", "解压", "截图", "计算器", "录屏", "二维码",
+                       "autohotkey", "cheat engine", "beyond compare", "管理器", "burner",
+                       "efftool", "fab", "copy lnk", "del lnk")) return "工具";
 
             return "其他";
         }
@@ -2599,7 +2652,7 @@ namespace ShortcutPanel
     internal static class Updater
     {
         // 发版时改这里，并让 GitHub 上的 tag 与它一致（tag 可以带 v 前缀）
-        public const string CurrentVersion = "1.0.7";
+        public const string CurrentVersion = "1.0.8";
 
         // 默认更新仓库，可在 panel.cfg 的 updaterepo= 里改掉，不用重新编译
         public const string DefaultRepo = "ls888a/Launcher";
