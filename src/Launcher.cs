@@ -23,7 +23,7 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Launcher")]
 [assembly: AssemblyCompany("LS Studio")]
 [assembly: AssemblyCopyright("LS Studio Copyright © 2026")]
-[assembly: AssemblyFileVersion("1.0.5.0")]
+[assembly: AssemblyFileVersion("1.0.6.0")]
 [assembly: AssemblyVersion("1.0.3.0")]
 [assembly: NeutralResourcesLanguage("zh-CN")]
 [assembly: ComVisible(false)]
@@ -173,6 +173,12 @@ namespace ShortcutPanel
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT p);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X; public int Y; }
 
         [DllImport("user32.dll")]
         private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
@@ -2502,7 +2508,7 @@ namespace ShortcutPanel
     internal static class Updater
     {
         // 发版时改这里，并让 GitHub 上的 tag 与它一致（tag 可以带 v 前缀）
-        public const string CurrentVersion = "1.0.5";
+        public const string CurrentVersion = "1.0.6";
 
         // 默认更新仓库，可在 panel.cfg 的 updaterepo= 里改掉，不用重新编译
         public const string DefaultRepo = "ls888a/Launcher";
@@ -3548,12 +3554,25 @@ namespace ShortcutPanel
                 }
                 IdleTrimTick();
 
+                // 自己的菜单正开着（鼠标必然在面板外），这时不能收，不然菜单还开着面板先没了
+                if (CursorOverMenu(Cursor.Position))
+                {
+                    _edgeLeaveTick = 0;
+                    return;
+                }
+
                 Rectangle wa = Screen.FromControl(this).WorkingArea;
                 Point cur = Cursor.Position;
 
                 if (_edgeHidden)
                 {
-                    // 只在收起的那条线附近唤出：整条屏幕边都算会更烦人（任务栏一带乱开）
+                    // 自愈：处于「收起」状态，窗口却是整块面板那么大（比如中途改过位置），先恢复界面
+                    if (_stripHidden != null && Width > S(200) && Height > S(200))
+                    {
+                        LeaveStripState();
+                        return;
+                    }
+                    // 只在这条细线附近唤出：整条屏幕边都算会更烦人（任务栏一带乱开）
                     if (WakeZone().Contains(cur)) ExpandFromEdge();
                     return;
                 }
@@ -4090,6 +4109,8 @@ namespace ShortcutPanel
         // 按配置把窗口对齐到指定位置
         private void ApplyStartPos()
         {
+            // 从贴边细条状态直接改位置会留下"全黑大窗口"，先把界面恢复出来
+            LeaveStripState();
             string p = (_cfg.StartPos ?? "").Trim().ToLowerInvariant();
             if (p.Length == 0) p = "bottom";   // 没配置过就默认屏幕底部
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
@@ -4138,6 +4159,36 @@ namespace ShortcutPanel
 
             StartPosition = FormStartPosition.Manual;
             Bounds = ClampToWork(new Rectangle(x, y, w, h));
+        }
+
+        // 从「贴边一条细线」的状态直接恢复成正常面板（不做动画）。
+        // 改启动位置、改大小之类要先走这一步，否则会留下整块黑窗口。
+        private void LeaveStripState()
+        {
+            try
+            {
+                if (_edgeAnim != null) { try { _edgeAnim.Stop(); } catch { } }
+                _edgeAnimating = false;
+                if (!_edgeHidden && _stripHidden == null) return;
+                _edgeHidden = false;
+                BackColor = Theme.Bg;
+                if (_stripHidden != null)
+                {
+                    foreach (Control c in _stripHidden) c.Visible = true;
+                    _stripHidden = null;
+                }
+                MinimumSize = new Size(S(340), S(300));
+                try { TopMost = false; } catch { }
+                try
+                {
+                    int round = 2;
+                    DwmSetWindowAttribute(Handle, 33, ref round, 4);
+                }
+                catch { }
+                try { PerformLayout(); LayoutHeader(); } catch { }
+                Invalidate();
+            }
+            catch { }
         }
 
         private void LayoutHeader()
@@ -5601,6 +5652,31 @@ namespace ShortcutPanel
             return cm;
         }
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(POINT p);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X; public int Y; }
+
+        // 鼠标是不是停在自家菜单（含子菜单）上：菜单开着时不能自动收起，
+        // 否则菜单还没点完，面板先收成一条，再点"启动位置"就变成整块黑色空壳
+        private static bool CursorOverMenu(Point cur)
+        {
+            try
+            {
+                IntPtr h = WindowFromPoint(new POINT { X = cur.X, Y = cur.Y });
+                if (h == IntPtr.Zero) return false;
+                Control c = Control.FromHandle(h);
+                while (c != null)
+                {
+                    if (c is ToolStripDropDown) return true;
+                    c = c.Parent;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         // 子菜单是独立的 ToolStripDropDown，得把颜色一层层刷下去，
         // 否则会出现"主菜单白字、子菜单黑字"
         private void StyleMenuItems(ToolStripItemCollection items)
@@ -6947,6 +7023,7 @@ private static System.Threading.Mutex SingleMutex;
         }
     }
 }
+
 
 
 
