@@ -23,7 +23,7 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Launcher")]
 [assembly: AssemblyCompany("LS Studio")]
 [assembly: AssemblyCopyright("LS Studio Copyright © 2026")]
-[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.4.0")]
 [assembly: AssemblyVersion("1.0.3.0")]
 [assembly: NeutralResourcesLanguage("zh-CN")]
 [assembly: ComVisible(false)]
@@ -939,7 +939,7 @@ namespace ShortcutPanel
 
         // ---------- 启动位置 ----------
         // remember / topleft / bottomleft / topright / bottomright / center
-        public string StartPos = "remember";
+        public string StartPos = "bottom";
 
         // light / dark / system
         public string Theme = "system";
@@ -1584,6 +1584,8 @@ namespace ShortcutPanel
         private bool _dragging;
         private Point _dragStartScreen;
         private Point _dragStartForm;
+        // 右上角三个窗口按钮（最小化 / 最大化 / 关闭）
+        private bool _showChrome = true;
 
         private float _scale;
         private Bitmap _icon;
@@ -1655,6 +1657,7 @@ namespace ShortcutPanel
 
         private int HitButton(int x)
         {
+            if (!_showChrome) return -1;
             int baseX = Width - _btnW * 3;
             if (x < baseX || x >= Width) return -1;
             int i = (x - baseX) / _btnW;
@@ -1817,25 +1820,28 @@ namespace ShortcutPanel
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
             }
 
-            // 右侧三个按钮
-            for (int i = 0; i < 3; i++)
+            // 右侧不再画最小化/最大化/关闭三个按钮：窗口常驻托盘 + 贴边收起，用不上它们
+            if (_showChrome)
             {
-                int bx = Width - _btnW * 3 + i * _btnW;
-                bool hov = (_hover == i);
-                bool prs = (_pressed == i);
-
-                Color bg = Color.Empty;
-                if (i == 2 && (hov || prs)) bg = Color.FromArgb(232, 17, 35);
-                else if (hov || prs) bg = Theme.HoverBg;
-
-                if (bg != Color.Empty)
+                for (int i = 0; i < 3; i++)
                 {
-                    using (SolidBrush b = new SolidBrush(bg))
-                        g.FillRectangle(b, bx, 0, _btnW, Height);
-                }
+                    int bx = Width - _btnW * 3 + i * _btnW;
+                    bool hov = (_hover == i);
+                    bool prs = (_pressed == i);
 
-                Color fg = (i == 2 && (hov || prs)) ? Color.White : Theme.Text;
-                DrawGlyph(g, i, bx, fg);
+                    Color bg = Color.Empty;
+                    if (i == 2 && (hov || prs)) bg = Color.FromArgb(232, 17, 35);
+                    else if (hov || prs) bg = Theme.HoverBg;
+
+                    if (bg != Color.Empty)
+                    {
+                        using (SolidBrush b = new SolidBrush(bg))
+                            g.FillRectangle(b, bx, 0, _btnW, Height);
+                    }
+
+                    Color fg = (i == 2 && (hov || prs)) ? Color.White : Theme.Text;
+                    DrawGlyph(g, i, bx, fg);
+                }
             }
 
             // 底部分隔线，和下面的头部连成一体
@@ -2496,7 +2502,7 @@ namespace ShortcutPanel
     internal static class Updater
     {
         // 发版时改这里，并让 GitHub 上的 tag 与它一致（tag 可以带 v 前缀）
-        public const string CurrentVersion = "1.0.3";
+        public const string CurrentVersion = "1.0.4";
 
         // 默认更新仓库，可在 panel.cfg 的 updaterepo= 里改掉，不用重新编译
         public const string DefaultRepo = "ls888a/Launcher";
@@ -3017,7 +3023,7 @@ namespace ShortcutPanel
         private readonly object _bgLock = new object();
         private HashSet<string> _bgQueued = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private Queue<IconJob> _iconJobs = new Queue<IconJob>();
-        private const int MaxIconWorkers = 3;
+        private const int MaxIconWorkers = 8;
         private int _workerCount;
 
         private class IconJob
@@ -3051,6 +3057,8 @@ namespace ShortcutPanel
         private Point _rzStartCursor;
         private Rectangle _rzStartBounds;
         private bool _closingForRestart;
+        // 只有托盘里的「退出」才真的结束进程，其余关闭动作都是收起
+        private bool _reallyQuit;
         private bool _updateChecking;
         // 命令行 --silent（开机启动）：不弹面板，只驻留托盘
         internal static bool StartSilent;
@@ -3069,7 +3077,14 @@ namespace ShortcutPanel
         private System.Collections.Generic.List<Control> _stripHidden;
         private Rectangle _edgeOpenBounds; // 展开时的完整矩形
         private int _edgeLeaveTick;        // 鼠标离开的时刻，用来做延时收起
+        private bool _edgeArmed;           // 鼠标进过面板后才允许自动收起（避免刚启动就收）
         private bool _edgeSuppress;        // 程序自己在改 Bounds，别当成用户拖窗
+        // 展开 / 收起的滑动动画
+        private System.Windows.Forms.Timer _edgeAnim;
+        private bool _edgeAnimating;
+        private Rectangle _animFrom, _animTo;
+        private int _animTick;
+        private bool _animExpand;
         /// 多选时的锚点（Shift 范围选择的起点）
         private IconTile _selAnchor;
         private int _lastLaunchTick;
@@ -3143,6 +3158,8 @@ namespace ShortcutPanel
             Icon = AppIcon.Create();
             AllowDrop = true;
             KeyPreview = true;
+            // 任务栏不占位置：控制入口统一放在通知区域（托盘图标关了才回退到任务栏按钮）
+            ShowInTaskbar = false;
 
             // 一体化窗口：去掉系统标题栏和边框，标题栏自己画
             FormBorderStyle = FormBorderStyle.None;
@@ -3217,14 +3234,49 @@ namespace ShortcutPanel
             _titleBar.SysFirst = _cfg.SysFirst;
             _titleBar.Font = new Font("Microsoft YaHei UI", 9f);
             _titleBar.Cursor = Cursors.Default;
-            _titleBar.MinClick += delegate { WindowState = FormWindowState.Minimized; };
+            _titleBar.MinClick += delegate
+            {
+                // 任务栏没有按钮了，最小化等于“消失”：开着贴边收起就收成一条线，否则才真最小化
+                if (_cfg.EdgeHide)
+                {
+                    try
+                    {
+                        Rectangle warea = Screen.FromControl(this).WorkingArea;
+                        Rectangle b = Bounds;
+                        if (b.Bottom < warea.Bottom - S(2) && b.Top > warea.Top + S(2))
+                            Bounds = new Rectangle(b.Left, warea.Bottom - b.Height, b.Width, b.Height);
+                        CollapseToEdge();
+                        return;
+                    }
+                    catch { }
+                }
+                WindowState = FormWindowState.Minimized;
+            };
             _titleBar.MaxClick += delegate
             {
                 WindowState = (WindowState == FormWindowState.Maximized)
                     ? FormWindowState.Normal : FormWindowState.Maximized;
                 SyncMaximizedState();
             };
-            _titleBar.CloseClick += delegate { Close(); };
+            _titleBar.CloseClick += delegate
+            {
+                // 关闭按钮不真退出：开着贴边收起就收成一条线，否则躲进托盘
+                if (_cfg.EdgeHide)
+                {
+                    try
+                    {
+                        Rectangle warea = Screen.FromControl(this).WorkingArea;
+                        Rectangle b = Bounds;
+                        if (b.Bottom < warea.Bottom - S(2) && b.Top > warea.Top + S(2))
+                            Bounds = new Rectangle(b.Left, warea.Bottom - b.Height, b.Width, b.Height);
+                        _edgeArmed = true;
+                        CollapseToEdge();
+                        return;
+                    }
+                    catch { }
+                }
+                Hide();
+            };
             _titleBar.PageChanged += delegate { SwitchPage(_titleBar.Page); };
             Controls.Add(_titleBar);
 
@@ -3371,6 +3423,8 @@ namespace ShortcutPanel
                     _cfg.Save(_cfgPath);
                     _tray.Visible = _cfg.TrayIcon;
                     keep.Checked = _cfg.TrayIcon;
+                    // 托盘图标关掉了，任务栏得留个入口，不然面板收起来就找不回来了
+                    ShowInTaskbar = !_cfg.TrayIcon;
                 };
                 cm.Items.Add(keep);
 
@@ -3391,6 +3445,9 @@ namespace ShortcutPanel
 
         private void QuitApp()
         {
+            _reallyQuit = true;
+            // 真退出时先把守护进程停掉，否则它会把我们重新拉起来
+            try { Program.StopWatchdog(); } catch { }
             try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; } }
             catch { }
             Close();
@@ -3442,7 +3499,7 @@ namespace ShortcutPanel
                 if (_edgeTimer == null)
                 {
                     _edgeTimer = new System.Windows.Forms.Timer();
-                    _edgeTimer.Interval = 120;
+                    _edgeTimer.Interval = 60;
                     _edgeTimer.Tick += delegate { EdgeTick(); };
                 }
                 _edgeTimer.Start();
@@ -3474,19 +3531,18 @@ namespace ShortcutPanel
                 if (!_cfg.EdgeHide || WindowState != FormWindowState.Normal) return;
                 if (!Visible) return;
                 if (_rzMode != RZ_NONE) return;
+                if (_edgeAnimating) return;
+                IdleTrimTick();
 
                 Rectangle wa = Screen.FromControl(this).WorkingArea;
                 Point cur = Cursor.Position;
 
                 if (_edgeHidden)
                 {
-                    // 鼠标碰到这条边的任意位置就滑出来
-                    Rectangle probe;
-                    if (_edgeSide == -1) probe = new Rectangle(wa.Left, wa.Top, S(8), wa.Height);
-                    else if (_edgeSide == 1) probe = new Rectangle(wa.Right - S(8), wa.Top, S(8), wa.Height);
-                    else if (_edgeSide == -2) probe = new Rectangle(wa.Left, wa.Top, wa.Width, S(8));
-                    else probe = new Rectangle(wa.Left, wa.Bottom - S(8), wa.Width, S(8));
-                    probe.Inflate(S(2), S(2));
+                    // 只在收起的那条线附近唤出：整条屏幕边都算会更烦人（任务栏一带乱开）
+                    Rectangle probe = Bounds;
+                    if (_edgeSide == -1 || _edgeSide == 1) probe.Inflate(S(8), S(2));
+                    else probe.Inflate(S(2), S(8));
                     if (probe.Contains(cur)) ExpandFromEdge();
                     return;
                 }
@@ -3503,12 +3559,13 @@ namespace ShortcutPanel
                 bool inside = Bounds.Contains(cur);
                 if (inside)
                 {
+                    _edgeArmed = true;      // 鼠标进过面板，之后离开才自动收起
                     _edgeLeaveTick = 0;
                 }
                 else
                 {
                     if (_edgeLeaveTick == 0) _edgeLeaveTick = Environment.TickCount;
-                    else if (Environment.TickCount - _edgeLeaveTick > 700) CollapseToEdge();
+                    else if (_edgeArmed && Environment.TickCount - _edgeLeaveTick > 150) CollapseToEdge();
                 }
             }
             catch { }
@@ -3518,6 +3575,7 @@ namespace ShortcutPanel
         {
             try
             {
+                if (_edgeHidden || _edgeAnimating) return;
                 Rectangle wa = Screen.FromControl(this).WorkingArea;
                 // 左 / 右 优先，其次 上 / 下
                 if (Left <= wa.Left + S(2)) _edgeSide = -1;
@@ -3543,18 +3601,18 @@ namespace ShortcutPanel
                 BackColor = Color.Black;
 
                 Rectangle b = Bounds;
+                Rectangle target;
                 if (_edgeSide == -1 || _edgeSide == 1)
                 {
                     // 竖条：细，长度跟着窗口整条边
                     int x = (_edgeSide < 0) ? wa.Left : wa.Right - g;
-                    Bounds = new Rectangle(x, b.Top, g, b.Height);
+                    target = new Rectangle(x, b.Top, g, b.Height);
                 }
                 else
                 {
                     int y = (_edgeSide < 0) ? wa.Top : wa.Bottom - g;
-                    Bounds = new Rectangle(b.Left, y, b.Width, g);
+                    target = new Rectangle(b.Left, y, b.Width, g);
                 }
-                Invalidate();
 
                 // 系统圆角（DWMWCP_ROUND）会把这条 3px 细条的两端和上下边裁掉，
                 // 看起来就是发虚的圆头胶囊；收成一条时必须关掉圆角
@@ -3564,21 +3622,116 @@ namespace ShortcutPanel
                     DwmSetWindowAttribute(Handle, 33, ref noRound, 4);
                 }
                 catch { }
-                try { Update(); } catch { }
 
                 // 细条浮在所有窗口之上
                 try { TopMost = true; } catch { }
+
+                // 滑过去收成一条
+                AnimateEdgeTo(target, false);
             }
             catch (Exception) { _edgeHidden = false; }
             finally { _edgeSuppress = false; }
+        }
+
+        // ---------- 展开 / 收起的滑动动画 ----------
+        private void AnimateEdgeTo(Rectangle target, bool expanding)
+        {
+            _animFrom = Bounds;
+            _animTo = target;
+            _animExpand = expanding;
+            _animTick = 0;
+            if (_animFrom == _animTo)
+            {
+                Bounds = target;
+                FinishEdgeAnim();
+                return;
+            }
+            if (_edgeAnim == null)
+            {
+                _edgeAnim = new System.Windows.Forms.Timer();
+                _edgeAnim.Interval = 14;
+                _edgeAnim.Tick += delegate { EdgeAnimTick(); };
+            }
+            _edgeAnimating = true;
+            _edgeAnim.Start();
+        }
+
+        private const int EdgeAnimSteps = 10;  // 10 * 14ms ≈ 140ms
+
+        private void EdgeAnimTick()
+        {
+            try
+            {
+                _animTick++;
+                double t = _animTick / (double)EdgeAnimSteps;
+                if (t > 1.0) t = 1.0;
+                double e = 1.0 - Math.Pow(1.0 - t, 3);   // 先快后慢
+                Rectangle r = new Rectangle(
+                    (int)Math.Round(_animFrom.X + (_animTo.X - _animFrom.X) * e),
+                    (int)Math.Round(_animFrom.Y + (_animTo.Y - _animFrom.Y) * e),
+                    (int)Math.Round(_animFrom.Width + (_animTo.Width - _animFrom.Width) * e),
+                    (int)Math.Round(_animFrom.Height + (_animTo.Height - _animFrom.Height) * e));
+                if (r.Width < 1) r.Width = 1;
+                if (r.Height < 1) r.Height = 1;
+                Bounds = r;
+                if (t >= 1.0)
+                {
+                    _edgeAnim.Stop();
+                    _edgeAnimating = false;
+                    Bounds = _animTo;
+                    FinishEdgeAnim();
+                }
+            }
+            catch
+            {
+                try { _edgeAnim.Stop(); } catch { }
+                _edgeAnimating = false;
+                FinishEdgeAnim();
+            }
+        }
+
+        private void FinishEdgeAnim()
+        {
+            if (!_animExpand)
+            {
+                // 收好了：只剩一条纯黑细线
+                BackColor = Color.Black;
+                try { TopMost = true; } catch { }
+                Invalidate();
+                try { Update(); } catch { }
+                ScheduleTrim();
+            }
+            else
+            {
+                // 展开了：把界面放回来
+                BackColor = Theme.Bg;
+                if (_stripHidden != null)
+                {
+                    foreach (Control c in _stripHidden) c.Visible = true;
+                    _stripHidden = null;
+                }
+                MinimumSize = new Size(S(340), S(300));
+                PerformLayout();
+                LayoutHeader();
+                try { TopMost = false; } catch { }
+                try
+                {
+                    int round = 2;   // 展开后恢复系统圆角
+                    DwmSetWindowAttribute(Handle, 33, ref round, 4);
+                }
+                catch { }
+                ApplyRoundRegion();
+                Invalidate();
+            }
         }
 
         private void ExpandFromEdge()
         {
             try
             {
-                if (!_edgeHidden) return;
+                if (!_edgeHidden || _edgeAnimating) return;
                 _edgeHidden = false;
+                _edgeArmed = true;
                 _edgeLeaveTick = 0;
                 _edgeSuppress = true;
                 Rectangle r = _edgeOpenBounds;
@@ -3592,27 +3745,11 @@ namespace ShortcutPanel
                 else if (_edgeSide == 1) r.X = wa2.Right - r.Width;
                 else if (_edgeSide == -2) r.Y = wa2.Top;
                 else r.Y = wa2.Bottom - r.Height;
-                MinimumSize = new Size(S(340), S(300));
-                Bounds = r;
 
-                // 恢复界面
+                // 动画期间不受最小尺寸限制，界面先藏着，展开到位再放出来
+                MinimumSize = Size.Empty;
                 BackColor = Theme.Bg;
-                if (_stripHidden != null)
-                {
-                    foreach (Control c in _stripHidden) c.Visible = true;
-                    _stripHidden = null;
-                }
-                PerformLayout();
-                LayoutHeader();
-
-                try { TopMost = false; } catch { }
-                try
-                {
-                    int round = 2;   // 展开后恢复系统圆角
-                    DwmSetWindowAttribute(Handle, 33, ref round, 4);
-                }
-                catch { }
-                ApplyRoundRegion();
+                AnimateEdgeTo(r, true);
             }
             catch { _edgeHidden = false; }
             finally { _edgeSuppress = false; }
@@ -3621,7 +3758,7 @@ namespace ShortcutPanel
         private bool IsRememberPos()
         {
             string p = _cfg.StartPos;
-            return string.IsNullOrEmpty(p) || string.Equals(p, "remember", StringComparison.OrdinalIgnoreCase);
+            return string.Equals((p ?? "").Trim(), "remember", StringComparison.OrdinalIgnoreCase);
         }
 
         protected override void OnLoad(EventArgs e)
@@ -3644,6 +3781,7 @@ namespace ShortcutPanel
 
             // 托盘图标 + 开机启动同步 + 贴边收起
             SetupTray();
+            ShowInTaskbar = !(_cfg.TrayIcon && _tray != null);
             try
             {
                 // 配置里开着但注册表没写（比如程序挪了位置），补上；关着就不去动注册表
@@ -3652,11 +3790,29 @@ namespace ShortcutPanel
             catch { }
             ApplyEdgeHideMode();
 
-            // 开机启动（--silent）：有托盘图标就悄悄躲在托盘里，不弹面板
+            // 开机启动（--silent）：开了贴边收起就直接在屏幕底部收成一条细线，否则躲进托盘
             if (StartSilent)
             {
                 StartSilent = false;
-                if (_cfg.TrayIcon)
+                if (_cfg.EdgeHide)
+                {
+                    try
+                    {
+                        Rectangle wa = Screen.FromControl(this).WorkingArea;
+                        Rectangle b = Bounds;
+                        if (b.Width < S(200) || b.Height < S(200))
+                            b = new Rectangle(wa.Left + (wa.Width - S(600)) / 2, wa.Top + S(120),
+                                              Math.Min(S(600), wa.Width), Math.Min(S(680), wa.Height));
+                        // 先贴到底边，避免弹出后再“跳”一下
+                        Bounds = new Rectangle(b.Left, wa.Bottom - b.Height, b.Width, b.Height);
+                        BeginInvoke((MethodInvoker)delegate
+                        {
+                            try { CollapseToEdge(); } catch { }
+                        });
+                    }
+                    catch { }
+                }
+                else if (_cfg.TrayIcon)
                 {
                     Hide();
                 }
@@ -3835,6 +3991,7 @@ namespace ShortcutPanel
         private void ApplyStartPos()
         {
             string p = (_cfg.StartPos ?? "").Trim().ToLowerInvariant();
+            if (p.Length == 0) p = "bottom";   // 没配置过就默认屏幕底部
             Rectangle wa = Screen.PrimaryScreen.WorkingArea;
 
             int w, h;
@@ -3855,6 +4012,10 @@ namespace ShortcutPanel
             int y = wa.Top;
             switch (p)
             {
+                case "top":
+                    x = wa.Left + (wa.Width - w) / 2; y = wa.Top; break;
+                case "bottom":
+                    x = wa.Left + (wa.Width - w) / 2; y = wa.Bottom - h; break;
                 case "topleft":
                     x = wa.Left; y = wa.Top; break;
                 case "bottomleft":
@@ -4375,22 +4536,9 @@ namespace ShortcutPanel
             if (_iconCache.TryGetValue(path, out b) && b != null) return b;
 
             int px = IconPx();
-            string key = IconStore.MakeKey(path, px);
-            _iconKeys[path] = key;
+            _iconKeys[path] = IconStore.MakeKey(path, px);
 
-            // 上次存过的图标：直接从内存里的 icons.dat 解开，不用再问系统
-            byte[] png;
-            if (_iconStore.TryGetValue(key, out png) && png != null && png.Length > 0)
-            {
-                Bitmap fromStore = DecodePng(png);
-                if (fromStore != null)
-                {
-                    _iconCache[path] = fromStore;
-                    return fromStore;
-                }
-            }
-
-            // 先摆占位图，真图标交给后台线程，窗口不必等它
+            // 先摆占位图，真图标（含 icons.dat 里的缓存）一律交给后台线程解，界面不被拖住
             b = IconHelper.Placeholder(px);
             _iconCache[path] = b;
             QueueIcon(path, px);
@@ -4463,17 +4611,31 @@ namespace ShortcutPanel
         private void LoadIconWorker(string path, int px)
         {
             Bitmap bmp = null;
-            try
+            byte[] cached = null;
+            string key = IconStore.MakeKey(path, px);
+            lock (_bgLock)
             {
-                if (path.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase) && path.IndexOf('!') > 0)
-                {
-                    // 商店应用：直接去包目录里挑 logo
-                    string aumid = path.Substring("shell:AppsFolder\\".Length);
-                    bmp = IconHelper.GetUwpIcon(aumid, px);
-                }
-                if (bmp == null) bmp = IconHelper.GetReal(path, px);
+                byte[] tmp;
+                if (_iconStore.TryGetValue(key, out tmp)) cached = tmp;
             }
-            catch { }
+
+            // icons.dat 里已经有上次的图标，直接解 PNG 就行，不用再问系统
+            if (cached != null && cached.Length > 0) bmp = DecodePng(cached);
+
+            if (bmp == null)
+            {
+                try
+                {
+                    if (path.StartsWith("shell:AppsFolder\\", StringComparison.OrdinalIgnoreCase) && path.IndexOf('!') > 0)
+                    {
+                        // 商店应用：直接去包目录里挑 logo
+                        string aumid = path.Substring("shell:AppsFolder\\".Length);
+                        bmp = IconHelper.GetUwpIcon(aumid, px);
+                    }
+                    if (bmp == null) bmp = IconHelper.GetReal(path, px);
+                }
+                catch { }
+            }
 
             Bitmap forUi = null;
             if (bmp != null) { try { forUi = new Bitmap(bmp); } catch { } }
@@ -4504,9 +4666,8 @@ namespace ShortcutPanel
 
                     if (png != null)
                     {
-                        string key = IconStore.MakeKey(path, px);
                         _iconKeys[path] = key;
-                        _iconStore[key] = png;
+                        lock (_bgLock) { _iconStore[key] = png; }
                         _iconStoreDirty++;
                         if (_iconStoreDirty >= 8) SaveIconStore(false);
                     }
@@ -4521,9 +4682,18 @@ namespace ShortcutPanel
             _iconStoreDirty = 0;
             try
             {
-                Dictionary<string, byte[]> snapshot = new Dictionary<string, byte[]>(_iconStore, StringComparer.OrdinalIgnoreCase);
+                Dictionary<string, byte[]> snapshot;
+                lock (_bgLock) { snapshot = new Dictionary<string, byte[]>(_iconStore, StringComparer.OrdinalIgnoreCase); }
                 HashSet<string> live = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                // 两个页面的条目都要留着，不然来回切页会把另一页的图标缓存删掉，下次又得重新取
                 foreach (AppEntry e in _all) if (e != null && e.FilePath != null) live.Add(e.FilePath.ToLowerInvariant());
+                if (_sysCache != null)
+                    foreach (AppEntry e in _sysCache) if (e != null && e.FilePath != null) live.Add(e.FilePath.ToLowerInvariant());
+                try
+                {
+                    foreach (string f in Directory.GetFiles(_appsDir)) live.Add(f.ToLowerInvariant());
+                }
+                catch { }
 
                 string path = _iconStorePath;
                 if (sync)
@@ -4754,6 +4924,7 @@ namespace ShortcutPanel
             _canvas.ResumeLayout(true);
             RelayoutFlow();
             SetScroll(_scrollY);
+            ScheduleTrim();
         }
 
         private int GroupHeaderWidth()
@@ -4960,6 +5131,24 @@ namespace ShortcutPanel
                 t.Stop();
                 t.Dispose();
                 if (IsDisposed) return;
+
+                // 开着贴边收起：直接收成一条细线，不去最小化
+                if (_cfg != null && _cfg.EdgeHide && Visible && WindowState == FormWindowState.Normal)
+                {
+                    try
+                    {
+                        Rectangle wa = Screen.FromControl(this).WorkingArea;
+                        Rectangle b = Bounds;
+                        bool atEdge = Left <= wa.Left + S(4) || Right >= wa.Right - S(4)
+                                   || Top <= wa.Top + S(4) || Bottom >= wa.Bottom - S(4);
+                        // 没贴边就收到底部（和“启动位置=底部”一致）
+                        if (!atEdge) Bounds = new Rectangle(b.Left, wa.Bottom - b.Height, b.Width, b.Height);
+                        CollapseToEdge();
+                        return;
+                    }
+                    catch { }
+                }
+
                 if (WindowState != FormWindowState.Minimized)
                     WindowState = FormWindowState.Minimized;
             };
@@ -5368,6 +5557,9 @@ namespace ShortcutPanel
                         foreach (IconTile t in batch) Launch(t.Entry.FilePath, false);
                     });
                     cm.Items.Add(new ToolStripSeparator());
+                    List<IconTile> batchAdd = sel;
+                    cm.Items.Add("添加到我的页面", null, delegate { AddToMine(batchAdd); });
+                    cm.Items.Add(new ToolStripSeparator());
                     cm.Items.Add("选择全部", null, delegate { SelectAllTiles(); });
                     cm.Items.Add("取消多选", null, delegate { ClearSelection(); });
                 }
@@ -5375,6 +5567,10 @@ namespace ShortcutPanel
                 {
                     cm.Items.Add("打开", null, delegate { Launch(en.FilePath, false); });
                     if (en.Aumid == null) cm.Items.Add("以管理员身份运行", null, delegate { Launch(en.FilePath, true); });
+                    cm.Items.Add(new ToolStripSeparator());
+                    List<IconTile> oneAdd = new List<IconTile>();
+                    oneAdd.Add(tile);
+                    cm.Items.Add("添加到我的页面", null, delegate { AddToMine(oneAdd); });
                     cm.Items.Add(new ToolStripSeparator());
 
                     if (en.Aumid == null)
@@ -5532,6 +5728,70 @@ namespace ShortcutPanel
             }
         }
 
+        // 系统页的条目复制一份到「我的」页面（Apps 文件夹）：快捷方式直接拷，
+        // 商店应用没有文件，就现造一个指向 shell:AppsFolder\AUMID 的 .lnk
+        private void AddToMine(List<IconTile> tiles)
+        {
+            if (tiles == null || tiles.Count == 0) return;
+            try { if (!Directory.Exists(_appsDir)) Directory.CreateDirectory(_appsDir); }
+            catch { }
+
+            int ok = 0;
+            string lastErr = null;
+            foreach (IconTile t in tiles)
+            {
+                AppEntry en = t.Entry;
+                try
+                {
+                    if (en.Aumid != null)
+                    {
+                        string name = SafeFileName(en.DisplayName);
+                        string dst = UniquePath(Path.Combine(_appsDir, name + ".lnk"));
+                        Type wt = Type.GetTypeFromProgID("WScript.Shell");
+                        if (wt == null) throw new Exception("系统缺少 WScript.Shell");
+                        object sh = Activator.CreateInstance(wt);
+                        try
+                        {
+                            object sc = wt.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, sh, new object[] { dst });
+                            wt.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { "explorer.exe" });
+                            wt.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc,
+                                new object[] { "\"shell:AppsFolder\\" + en.Aumid + "\"" });
+                            wt.InvokeMember("Description", BindingFlags.SetProperty, null, sc, new object[] { en.DisplayName });
+                            wt.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+                        }
+                        finally { try { Marshal.ReleaseComObject(sh); } catch { } }
+                    }
+                    else
+                    {
+                        string dst = UniquePath(Path.Combine(_appsDir, Path.GetFileName(en.FilePath)));
+                        File.Copy(en.FilePath, dst, false);
+                    }
+                    ok++;
+                }
+                catch (Exception ex) { lastErr = ex.Message; }
+            }
+
+            if (ok > 0 && _tray != null && _tray.Visible)
+            {
+                try { _tray.ShowBalloonTip(1200, "已添加到我的页面", "共 " + ok + " 项", ToolTipIcon.None); }
+                catch { }
+            }
+            if (ok == 0 && lastErr != null)
+                MessageBox.Show(this, "添加失败：\r\n" + lastErr, "添加到我的页面", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        private static string SafeFileName(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "快捷方式";
+            char[] bad = Path.GetInvalidFileNameChars();
+            StringBuilder sb = new StringBuilder(s.Length);
+            foreach (char c in s) sb.Append(Array.IndexOf(bad, c) >= 0 ? '_' : c);
+            string r = sb.ToString().Trim();
+            if (r.Length == 0) r = "快捷方式";
+            return r.Length > 100 ? r.Substring(0, 100) : r;
+        }
+
+        // App 文件夹里已有同名文件就加序号，绝不覆盖用户自己的东西
         private void RenameEntry(AppEntry en)
         {
             string cur = en.DisplayName;
@@ -5796,12 +6056,14 @@ namespace ShortcutPanel
             cm.Items.Add(sizeItem);
 
             ToolStripMenuItem posItem = new ToolStripMenuItem("启动位置");
-            AddPosItem(posItem, "记住上次位置", "remember");
+            AddPosItem(posItem, "屏幕底部", "bottom");
+            AddPosItem(posItem, "屏幕顶部", "top");
+            AddPosItem(posItem, "屏幕居中", "center");
             AddPosItem(posItem, "左上角", "topleft");
             AddPosItem(posItem, "左下角", "bottomleft");
             AddPosItem(posItem, "右上角", "topright");
             AddPosItem(posItem, "右下角", "bottomright");
-            AddPosItem(posItem, "屏幕居中", "center");
+            AddPosItem(posItem, "记住上次位置", "remember");
             cm.Items.Add(posItem);
 
             ToolStripMenuItem themeItem = new ToolStripMenuItem("主题");
@@ -5952,7 +6214,7 @@ namespace ShortcutPanel
         private void AddPosItem(ToolStripMenuItem parent, string label, string key)
         {
             ToolStripMenuItem it = new ToolStripMenuItem(label);
-            it.Checked = string.Equals((_cfg.StartPos ?? "remember"), key, StringComparison.OrdinalIgnoreCase);
+            it.Checked = string.Equals((_cfg.StartPos ?? "bottom"), key, StringComparison.OrdinalIgnoreCase);
             it.Click += delegate
             {
                 _cfg.StartPos = key;
@@ -6109,6 +6371,80 @@ namespace ShortcutPanel
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
 
+        [DllImport("psapi.dll")]
+        private static extern int EmptyWorkingSet(IntPtr hProc);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool SetProcessWorkingSetSize(IntPtr hProc, IntPtr min, IntPtr max);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        private Timer _trimTimer;
+        private int _trimBoost;      // 启动后多清几次，把刚加载的图标页换出去
+        private int _lastTrimTick;
+
+        // 把暂时用不到的页面换出内存：界面重建、收起、启动完成后各清一次
+        private void ScheduleTrim()
+        {
+            ScheduleTrim(1200);
+        }
+
+        private void ScheduleTrim(int delay)
+        {
+            try
+            {
+                if (_trimTimer == null)
+                {
+                    _trimTimer = new Timer();
+                    _trimTimer.Tick += delegate
+                    {
+                        _trimTimer.Stop();
+                        TrimMemory();
+                    };
+                }
+                _trimTimer.Stop();
+                _trimTimer.Interval = delay;
+                _trimTimer.Start();
+            }
+            catch { }
+        }
+
+        private void TrimMemory()
+        {
+            try
+            {
+                if (IsDisposed || Disposing) return;
+                _lastTrimTick = Environment.TickCount;
+                GC.Collect(2, GCCollectionMode.Forced, true);
+                GC.WaitForPendingFinalizers();
+                GC.Collect(2, GCCollectionMode.Forced, true);
+                IntPtr h = Process.GetCurrentProcess().Handle;
+                try { SetProcessWorkingSetSize(h, new IntPtr(-1), new IntPtr(-1)); }
+                catch { }
+                try { EmptyWorkingSet(h); }
+                catch { }
+            }
+            catch { }
+            if (_trimBoost > 0)
+            {
+                _trimBoost--;
+                ScheduleTrim(2000);
+            }
+        }
+
+        // 空闲（收起或不在前台）时每 10 秒把内存换出一次
+        private void IdleTrimTick()
+        {
+            int now = Environment.TickCount;
+            if (_lastTrimTick == 0) { _lastTrimTick = now; return; }
+            if (now - _lastTrimTick < 10000) return;
+            if (!Visible) return;
+            bool foreground = GetForegroundWindow() == Handle;
+            if (foreground && !_edgeHidden) return;
+            TrimMemory();
+        }
+
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
@@ -6121,6 +6457,8 @@ namespace ShortcutPanel
             base.OnShown(e);
             ApplyDarkTitleBar();
             ApplyRoundCorner();
+            _trimBoost = 4;
+            ScheduleTrim(1500);
         }
 
         // 窗口圆角：先让系统裁（Win11 平滑），再用 Region 兜底（无边框窗口系统不裁）
@@ -6190,12 +6528,34 @@ namespace ShortcutPanel
 
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // 用户点关闭 / Alt+F4：不退出，收进托盘或贴边收起（只有托盘「退出」才真结束）
+            if (!_reallyQuit && !_closingForRestart && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                if (_cfg.EdgeHide)
+                {
+                    try
+                    {
+                        Rectangle warea = Screen.FromControl(this).WorkingArea;
+                        Rectangle b = Bounds;
+                        if (b.Bottom < warea.Bottom - S(2) && b.Top > warea.Top + S(2))
+                            Bounds = new Rectangle(b.Left, warea.Bottom - b.Height, b.Width, b.Height);
+                        _edgeArmed = true;
+                        CollapseToEdge();
+                    }
+                    catch { Hide(); }
+                }
+                else Hide();
+                return;
+            }
+
             // 贴边收起时窗口只是 6px 宽的窄条，别把这个尺寸存进配置
             Rectangle save = _edgeHidden ? _edgeOpenBounds
                 : ((WindowState == FormWindowState.Normal) ? Bounds : RestoreBounds);
             if (save.Width >= S(200) && save.Height >= S(200)) _cfg.Bounds = save;
             _cfg.Save(_cfgPath);
 
+            try { Program.StopWatchdog(); } catch { }
             try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); _tray = null; } } catch { }
             try { if (_edgeTimer != null) { _edgeTimer.Stop(); _edgeTimer.Dispose(); _edgeTimer = null; } } catch { }
 
@@ -6233,6 +6593,17 @@ namespace ShortcutPanel
             // 命令行入口：Launcher.exe --checkupdate 直接查一次并弹结果，
             // 用来排查"为什么没提示更新"
             string[] argv = Environment.GetCommandLineArgs();
+
+            // 守护模式：等主进程退出后把它重新拉起来（任务管理器结束任务也杀不掉）
+            for (int i = 1; i < argv.Length; i++)
+            {
+                if (string.Equals(argv[i], "--watch", StringComparison.OrdinalIgnoreCase) && i + 1 < argv.Length)
+                {
+                    int wp;
+                    if (int.TryParse(argv[i + 1], out wp)) { WatchLoop(wp); return; }
+                }
+            }
+
             if (argv.Length > 1 && string.Equals(argv[1], "--checkupdate", StringComparison.OrdinalIgnoreCase))
             {
                 RunCheckUpdateCommand();
@@ -6242,7 +6613,152 @@ namespace ShortcutPanel
             for (int i = 1; i < argv.Length; i++)
                 if (string.Equals(argv[i], "--silent", StringComparison.OrdinalIgnoreCase)) MainForm.StartSilent = true;
 
+            // 单实例：已经被守护进程拉起来或用户手点，别开出第二个面板
+            try
+            {
+                for (int i = 0; i < 6; i++)
+                {
+                    bool created;
+                    SingleMutex = new System.Threading.Mutex(true, "Local\\LauncherPanelSingle", out created);
+                    if (created) break;
+                    SingleMutex.Dispose();
+                    SingleMutex = null;
+                    System.Threading.Thread.Sleep(250);
+                }
+                if (SingleMutex == null) return;
+            }
+            catch { }
+
+            StartWatchdog();
             Application.Run(new MainForm());
+        }
+
+private static System.Threading.Mutex SingleMutex;
+
+        private static string SelfExe()
+        {
+            try { return Assembly.GetExecutingAssembly().Location; }
+            catch { return Application.ExecutablePath; }
+        }
+
+        // ---------- 守护：被任务管理器结束后自动重启 ----------
+        // 关键点：守护进程必须「不是我们的子进程」。任务管理器「结束任务」会把整棵进程树
+        // 一起结束掉，子进程必死；所以这里借资源管理器（explorer.exe）去启动它，
+        // 它的父进程是 explorer，不在我们的进程树里，就能活下来把我们重新拉起来。
+        private static readonly string WatchFlagPath = Path.Combine(Path.GetTempPath(), "LauncherQuit.flag");
+
+        private static void StartWatchdog()
+        {
+            try
+            {
+                int pid = Process.GetCurrentProcess().Id;
+                string exe = SelfExe();
+                string dir;
+                try { dir = Path.GetDirectoryName(exe); } catch { dir = ""; }
+
+                // 清掉上次留下的临时快捷方式和退出标记
+                try
+                {
+                    foreach (string f in Directory.GetFiles(Path.GetTempPath(), "LauncherWatch_*.lnk"))
+                    { try { File.Delete(f); } catch { } }
+                }
+                catch { }
+                try { if (File.Exists(WatchFlagPath)) File.Delete(WatchFlagPath); } catch { }
+
+                string lnk = Path.Combine(Path.GetTempPath(), "LauncherWatch_" + pid + ".lnk");
+                if (MakeShortcut(lnk, exe, "--watch " + pid, dir))
+                {
+                    try
+                    {
+                        Process.Start("explorer.exe", "\"" + lnk + "\"");
+                        // 快捷方式用完就删，别在临时目录留垃圾
+                        string toDelete = lnk;
+                        System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                        {
+                            System.Threading.Thread.Sleep(4000);
+                            try { File.Delete(toDelete); } catch { }
+                        });
+                        return;
+                    }
+                    catch { }
+                }
+
+                // 兜底：资源管理器叫不动就直接当子进程起（被进程树结束时会一起死）
+                ProcessStartInfo psi = new ProcessStartInfo(exe, "--watch " + pid);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                try { psi.WorkingDirectory = dir; } catch { }
+                Process.Start(psi);
+            }
+            catch { }
+        }
+
+        /// <summary>真退出时打个「我是正常退出」的标记，守护进程看到就不重启了</summary>
+        internal static void StopWatchdog()
+        {
+            try { File.WriteAllText(WatchFlagPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")); } catch { }
+        }
+
+        private static bool MakeShortcut(string lnk, string target, string args, string workDir)
+        {
+            try
+            {
+                Type t = Type.GetTypeFromProgID("WScript.Shell");
+                if (t == null) return false;
+                object sh = Activator.CreateInstance(t);
+                object sc = t.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, sh, new object[] { lnk });
+                t.InvokeMember("TargetPath", BindingFlags.SetProperty, null, sc, new object[] { target });
+                t.InvokeMember("Arguments", BindingFlags.SetProperty, null, sc, new object[] { args });
+                if (workDir != null && workDir.Length > 0)
+                    t.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, sc, new object[] { workDir });
+                t.InvokeMember("Save", BindingFlags.InvokeMethod, null, sc, null);
+                return File.Exists(lnk);
+            }
+            catch { return false; }
+        }
+
+        private static void WatchLoop(int pid)
+        {
+            try
+            {
+                Process p = Process.GetProcessById(pid);
+                p.WaitForExit();
+            }
+            catch { }
+
+            // 正常退出（托盘「退出」/ 关机 / 更新重启）就别管了
+            try
+            {
+                if (File.Exists(WatchFlagPath))
+                {
+                    try { File.Delete(WatchFlagPath); } catch { }
+                    return;
+                }
+            }
+            catch { }
+
+            // 主进程是被外部强行结束的：拉起来，静默进托盘
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    string exe = SelfExe();
+                    ProcessStartInfo psi = new ProcessStartInfo(exe, "--silent");
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    try { psi.WorkingDirectory = Path.GetDirectoryName(exe); } catch { }
+                    Process np = Process.Start(psi);
+                    if (np != null)
+                    {
+                        System.Threading.Thread.Sleep(1800);
+                        try { if (!np.HasExited) return; }
+                        catch { return; }
+                    }
+                }
+                catch { }
+                System.Threading.Thread.Sleep(400);
+            }
         }
 
         private static void RunCheckUpdateCommand()
@@ -6331,3 +6847,8 @@ namespace ShortcutPanel
         }
     }
 }
+
+
+
+
+
