@@ -23,7 +23,7 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("Launcher")]
 [assembly: AssemblyCompany("LS Studio")]
 [assembly: AssemblyCopyright("LS Studio Copyright © 2026")]
-[assembly: AssemblyFileVersion("1.0.8.0")]
+[assembly: AssemblyFileVersion("1.0.9.0")]
 [assembly: AssemblyVersion("1.0.3.0")]
 [assembly: NeutralResourcesLanguage("zh-CN")]
 [assembly: ComVisible(false)]
@@ -2652,7 +2652,7 @@ namespace ShortcutPanel
     internal static class Updater
     {
         // 发版时改这里，并让 GitHub 上的 tag 与它一致（tag 可以带 v 前缀）
-        public const string CurrentVersion = "1.0.8";
+        public const string CurrentVersion = "1.0.9";
 
         // 默认更新仓库，可在 panel.cfg 的 updaterepo= 里改掉，不用重新编译
         public const string DefaultRepo = "ls888a/Launcher";
@@ -4055,7 +4055,7 @@ namespace ShortcutPanel
             catch { }
             ApplyEdgeHideMode();
 
-            // 开机启动（--silent）：开了贴边收起就直接在屏幕底部收成一条细线，否则躲进托盘
+            // 开机启动（--silent）：按配置的启动位置贴到对应那条边，开着贴边收起就收成一条细线，否则躲进托盘
             if (StartSilent)
             {
                 StartSilent = false;
@@ -4063,13 +4063,35 @@ namespace ShortcutPanel
                 {
                     try
                     {
-                        Rectangle wa = Screen.FromControl(this).WorkingArea;
                         Rectangle b = Bounds;
                         if (b.Width < S(200) || b.Height < S(200))
-                            b = new Rectangle(wa.Left + (wa.Width - S(600)) / 2, wa.Top + S(120),
-                                              Math.Min(S(600), wa.Width), Math.Min(S(680), wa.Height));
-                        // 先贴到底边，避免弹出后再“跳”一下
-                        Bounds = new Rectangle(b.Left, wa.Bottom - b.Height, b.Width, b.Height);
+                        {
+                            Rectangle wa0 = Screen.PrimaryScreen.WorkingArea;
+                            b = new Rectangle(wa0.Left + (wa0.Width - S(600)) / 2, wa0.Top + S(120),
+                                              Math.Min(S(600), wa0.Width), Math.Min(S(680), wa0.Height));
+                        }
+                        Rectangle wa = Screen.FromRectangle(b).WorkingArea;
+                        string sp = (_cfg.StartPos ?? "").Trim().ToLowerInvariant();
+                        int left = b.Left, top = b.Top;
+
+                        // 顶部类顶到上边、底部类贴到底边；居中/记住位置等就挑最近的一条边
+                        if (sp == "top" || sp == "topleft" || sp == "topright") top = wa.Top;
+                        else if (sp == "bottom" || sp == "bottomleft" || sp == "bottomright") top = wa.Bottom - b.Height;
+                        else
+                        {
+                            int dTop = b.Top - wa.Top;
+                            int dBottom = wa.Bottom - b.Bottom;
+                            int dLeft = b.Left - wa.Left;
+                            int dRight = wa.Right - b.Right;
+                            int d = Math.Min(Math.Min(dTop, dBottom), Math.Min(dLeft, dRight));
+                            if (d == dTop) top = wa.Top;
+                            else if (d == dBottom) top = wa.Bottom - b.Height;
+                            else if (d == dLeft) left = wa.Left;
+                            else left = wa.Right - b.Width;
+                        }
+
+                        // 先贴到对应边，避免弹出后再“跳”一下
+                        Bounds = new Rectangle(left, top, b.Width, b.Height);
                         BeginInvoke((MethodInvoker)delegate
                         {
                             try { CollapseToEdge(); } catch { }
