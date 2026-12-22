@@ -22,3 +22,6 @@ rust/launcher-gpui/screenshots/
 .idea/
 Thumbs.db
 desktop.ini
+
+# ---- 自动更新检查的本地缓存 ----
+update-cache.txt

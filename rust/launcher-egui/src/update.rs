@@ -12,6 +12,11 @@ use crate::VERSION;
 
 const REPO: &str = "ls888a/Launcher";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// GitHub 的镜像加速前缀：api.github.com / github.com 在这台机器上经常连不上，
+/// 匿名接口还有「每小时 60 次、按 IP 算」的限流（家里宽带是共享 IP，很容易被用光）
+const PROXY: &str = "https://gh-proxy.com/";
+/// 查过一次成功结果后多久内不再打扰接口
+const CACHE_TTL: u64 = 6 * 3600;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
@@ -22,6 +27,8 @@ pub enum Phase {
     NoAsset(String),
     Downloading(String),
     Ready(String),
+    /// GitHub 接口被限流了，附带「还有多少秒恢复」
+    Limited(u64),
     Failed,
 }
 
@@ -45,6 +52,10 @@ pub fn status_text() -> String {
         Phase::Checking => "检查更新…".into(),
         Phase::Downloading(v) => format!("正在下载 {}", v),
         Phase::Ready(v) => format!("{} 已就绪，重启生效", v),
+        Phase::Limited(s) => {
+            let m = ((s + 59) / 60).max(1);
+            format!("GitHub 接口限流，约 {} 分钟后可再查", m)
+        }
         Phase::Failed => "更新检查失败".into(),
         _ => String::new(),
     }
@@ -58,6 +69,18 @@ pub fn check(force: bool) {
     if force {
         STARTED.store(true, Ordering::SeqCst);
     }
+    // 6 小时内查过一次就不再打接口：匿名只有 60 次/小时，按 IP 算，
+    // 家里宽带是共享 IP，反复重启程序很容易把额度耗尽（这时界面会显示「更新检查失败」）
+    if !force {
+        if let Some((tag, ts)) = cache_read() {
+            let fresh = now_secs().saturating_sub(ts) < CACHE_TTL;
+            let latest = normalize(&tag);
+            if fresh && !latest.is_empty() && compare(&latest, &normalize(VERSION)) <= 0 {
+                set_phase(Phase::Latest(latest));
+                return;
+            }
+        }
+    }
     set_phase(Phase::Checking);
     std::thread::spawn(|| {
         if let Err(e) = run() {
@@ -68,47 +91,112 @@ pub fn check(force: bool) {
 }
 
 fn run() -> Result<(), ()> {
-    let url = format!("https://api.github.com/repos/{}/releases/latest", REPO);
-    let json = curl_text(&url).ok_or(())?;
-    let tag = pick(&json, "tag_name").ok_or(())?;
+    // 1) 正路：api.github.com；2) 直连不通/被限流就换镜像；3) 都不行再问 github.com 的跳转
+    let mut limited: Option<u64> = None;
+    for url in api_sources() {
+        match fetch_json(&url) {
+            Ok(json) => {
+                finish(&json, None);
+                return Ok(());
+            }
+            Err(FetchErr::Limited(secs)) => limited = Some(secs),
+            Err(FetchErr::Other) => {}
+        }
+    }
+    if let Some(tag) = fetch_tag_by_redirect() {
+        finish("", Some(tag));
+        return Ok(());
+    }
+    match limited {
+        Some(secs) => set_phase(Phase::Limited(secs)),
+        None => set_phase(Phase::Failed),
+    }
+    Ok(())
+}
+
+enum FetchErr {
+    Limited(u64),
+    Other,
+}
+
+fn api_sources() -> Vec<String> {
+    let base = format!("https://api.github.com/repos/{}/releases/latest", REPO);
+    vec![base.clone(), format!("{}{}", PROXY, base)]
+}
+
+/// 拿到 tag 之后的公共流程：比版本、挑附件、下载
+fn finish(json: &str, tag_opt: Option<String>) {
+    let had_json = !json.trim().is_empty();
+    let tag = match tag_opt.or_else(|| pick(json, "tag_name")) {
+        Some(t) => t,
+        None => {
+            set_phase(Phase::Failed);
+            return;
+        }
+    };
     let latest = normalize(&tag);
     if latest.is_empty() {
-        return Err(());
+        set_phase(Phase::Failed);
+        return;
     }
     if compare(&latest, &normalize(VERSION)) <= 0 {
+        cache_write(&latest);
         set_phase(Phase::Latest(latest));
-        return Ok(());
+        return;
     }
     // 只认和当前程序同一条版本线的附件（例如 Launcher-egui-v0.3.20.exe）
     let want = exe_family();
     let mut chosen: Option<String> = None;
-    for u in asset_urls(&json) {
+    for u in asset_urls(json) {
         let name = u.rsplit('/').next().unwrap_or("");
         if family_of(name) == want {
             chosen = Some(u);
             break;
         }
     }
-    let Some(dl) = chosen else {
-        set_phase(Phase::NoAsset(latest));
-        return Ok(());
+    let dl = match chosen {
+        Some(u) => u,
+        None => {
+            // 走的是「只拿到 tag」的兜底：发行版里一定有按约定命名的包，按当前 exe 名字推出来
+            if !had_json {
+                match guess_asset_url(&latest) {
+                    Some(u) => u,
+                    None => {
+                        set_phase(Phase::NoAsset(latest));
+                        return;
+                    }
+                }
+            } else {
+                set_phase(Phase::NoAsset(latest));
+                return;
+            }
+        }
     };
 
     set_phase(Phase::Downloading(format!("v{}", latest)));
     let dest = std::env::temp_dir().join(format!("launcher_update_v{}.exe", latest));
     let _ = std::fs::remove_file(&dest);
-    if curl_file(&dl, &dest).is_err() {
+    if !download(&dl, &dest) {
         set_phase(Phase::Failed);
-        return Ok(());
-    }
-    let size = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-    if size < 10000 {
-        let _ = std::fs::remove_file(&dest);
-        set_phase(Phase::Failed);
-        return Ok(());
+        return;
     }
     set_phase(Phase::Ready(format!("v{}", latest)));
-    Ok(())
+}
+
+/// 直连下载失败就走镜像（github.com 上的 release 下载地址在这台机器上经常连不上）
+fn download(url: &str, dest: &PathBuf) -> bool {
+    let ok = |p: &PathBuf| {
+        std::fs::metadata(p).map(|m| m.len() >= 10000).unwrap_or(false)
+    };
+    if curl_file(url, dest).is_ok() && ok(dest) {
+        return true;
+    }
+    let alt = format!("{}{}", PROXY, url);
+    if curl_file(&alt, dest).is_ok() && ok(dest) {
+        return true;
+    }
+    let _ = std::fs::remove_file(dest);
+    false
 }
 
 /// 已经下载好就写替换脚本、拉起它并返回 true（调用方随后关闭自己）
@@ -163,7 +251,46 @@ fn launch_installer(new_exe: &Path, self_exe: &Path) -> bool {
 
 // ---------- 小工具 ----------
 
-fn curl_text(url: &str) -> Option<String> {
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cache_path() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
+    exe.parent()
+        .map(|p| p.join("update-cache.txt"))
+        .unwrap_or_else(|| PathBuf::from("update-cache.txt"))
+}
+
+fn cache_read() -> Option<(String, u64)> {
+    let text = std::fs::read_to_string(cache_path()).ok()?;
+    let mut tag = String::new();
+    let mut ts = 0u64;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("tag=") {
+            tag = v.trim().to_string();
+        } else if let Some(v) = line.strip_prefix("ts=") {
+            ts = v.trim().parse().unwrap_or(0);
+        }
+    }
+    if tag.is_empty() {
+        None
+    } else {
+        Some((tag, ts))
+    }
+}
+
+fn cache_write(tag: &str) {
+    let text = format!("tag={}\nts={}\n", tag, now_secs());
+    let _ = std::fs::write(cache_path(), text);
+}
+
+/// curl 取文本：返回 (HTTP 状态码, 正文)。status 只代表 curl 自己跑没跑起来，
+/// 403（限流）也是 exit 0，所以必须把状态码单独抠出来，否则会被当成「拿到内容了」
+fn curl_text(url: &str) -> Option<(u32, String)> {
     let out = Command::new("curl.exe")
         .args([
             "-sSL",
@@ -173,6 +300,8 @@ fn curl_text(url: &str) -> Option<String> {
             "Accept: application/vnd.github+json",
             "-A",
             "Launcher-Updater",
+            "-w",
+            "\n__HTTP__%{http_code}",
             url,
         ])
         .creation_flags(CREATE_NO_WINDOW)
@@ -181,7 +310,109 @@ fn curl_text(url: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    String::from_utf8(out.stdout).ok()
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let i = text.rfind("__HTTP__")?;
+    let code = text[i + "__HTTP__".len()..].trim().parse::<u32>().ok()?;
+    Some((code, text[..i].to_string()))
+}
+
+fn fetch_json(url: &str) -> Result<String, FetchErr> {
+    let (code, body) = curl_text(url).ok_or(FetchErr::Other)?;
+    if (200..300).contains(&code) && body.contains("tag_name") {
+        return Ok(body);
+    }
+    if code == 403 || code == 429 {
+        let secs = if body.contains("rate limit") {
+            rate_reset_secs()
+        } else {
+            600
+        };
+        return Err(FetchErr::Limited(secs));
+    }
+    Err(FetchErr::Other)
+}
+
+/// 匿名限流还剩多久恢复：rate_limit 这个端点本身不占配额，可以放心问
+fn rate_reset_secs() -> u64 {
+    let out = Command::new("curl.exe")
+        .args([
+            "-sS",
+            "-D",
+            "-",
+            "-o",
+            "NUL",
+            "--max-time",
+            "10",
+            "-A",
+            "Launcher-Updater",
+            "https://api.github.com/rate_limit",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    if let Ok(o) = out {
+        let text = String::from_utf8_lossy(&o.stdout).to_lowercase();
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("x-ratelimit-reset:") {
+                if let Ok(reset) = v.trim().parse::<u64>() {
+                    return reset.saturating_sub(now_secs());
+                }
+            }
+        }
+    }
+    600
+}
+
+/// 兜底：直接访问 github.com/.../releases/latest，让它 302 到 /releases/tag/vX.Y.Z，
+/// 从最终地址里把 tag 抠出来（不消耗 API 配额）
+fn fetch_tag_by_redirect() -> Option<String> {
+    let url = format!("https://github.com/{}/releases/latest", REPO);
+    let out = Command::new("curl.exe")
+        .args([
+            "-sSL",
+            "--max-time",
+            "15",
+            "-A",
+            "Launcher-Updater",
+            "-o",
+            "NUL",
+            "-w",
+            "%{url_effective}",
+            &url,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    let i = s.rfind("/releases/tag/")?;
+    let tag = s[i + "/releases/tag/".len()..]
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    if tag.starts_with('v') && tag.len() > 1 {
+        Some(tag)
+    } else {
+        None
+    }
+}
+
+/// 只有 tag、没有附件清单时，按约定从当前 exe 名字推出附件名：
+/// Launcher-egui-v0.7.23.exe + tag v0.7.24 → .../download/v0.7.24/Launcher-egui-v0.7.24.exe
+fn guess_asset_url(latest: &str) -> Option<String> {
+    let p = std::env::current_exe().ok()?;
+    let stem = p.file_stem()?.to_string_lossy().to_string();
+    let i = stem.rfind("-v")?;
+    let tail = &stem[i + 2..];
+    if !tail.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        return None;
+    }
+    let head = &stem[..i];
+    Some(format!(
+        "https://github.com/{}/releases/download/v{}/{}-v{}.exe",
+        REPO, latest, head, latest
+    ))
 }
 
 fn curl_file(url: &str, dest: &PathBuf) -> Result<(), ()> {
