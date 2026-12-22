@@ -1,0 +1,24 @@
+# ---- Rust 构建产物（动辄十几 GB，绝对不要进仓库）----
+rust/**/target/
+rust/**/*.pdb
+rust/**/*.rlib
+rust/**/*.d
+
+# ---- 编译出来的 exe / 压缩包：只作为 GitHub Release 附件，不进源码库 ----
+rust/**/*.exe
+rust/**/*.rar
+rust/**/*.zip
+
+# ---- 各机器本地运行配置（窗口位置、固定图标等，因人而异）----
+rust/**/panel-egui.cfg
+panel.cfg
+
+# ---- 文档截图 ----
+rust/launcher-gpui/screenshots/
+
+# ---- 编辑器 / 系统杂项 ----
+*.bak
+.vs/
+.idea/
+Thumbs.db
+desktop.ini

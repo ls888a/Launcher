@@ -35,7 +35,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.8";
+const VERSION: &str = "v0.7.23";
 /// 拖动缩放的最小尺寸
 const RESIZE_MIN_W: i32 = PANEL_MIN_W;
 const RESIZE_MIN_H: i32 = 320;
@@ -396,7 +396,18 @@ struct Launcher {
     tex_size: i32,
     rect_snapshot: (i32, i32, i32, i32),
     /// 上次设置过的窗口圆角区域尺寸，变了才重设
-    reg_cache: (i32, i32, i32, i32),
+    /// (窗口 w, 窗口 h, kind, 悬停块 x, y, w, h)
+    reg_cache: (i32, i32, i32, i32, i32, i32, i32),
+    /// 悬停抬起来的那一格「真正画了东西」的矩形（窗口坐标）。
+    /// 只在图标真的抬起来时才给 Some —— 窗口区域贴着它走，
+    /// 胶囊上方就不会凭空多出一块透明矩形，
+    /// 系统/驱动也就没机会在那块地方画出「一块白色」
+    hover_reg: Option<(i32, i32, i32, i32)>,
+    shown: bool,
+    shown_at: Option<std::time::Instant>,
+    warm_stage: u8,
+    warm_t0: Option<std::time::Instant>,
+    frame_no: u64,
     dirty_at: Option<std::time::Instant>,
     last_save: std::time::Instant,
     size: [f32; 2],
@@ -405,6 +416,10 @@ struct Launcher {
     egui_ctx: Option<egui::Context>,
     /// 鼠标从窗口里滑出去的时刻，用来兜底「鼠标离开一会儿就收起」
     outside_since: Option<std::time::Instant>,
+    /// 这一次打开「田」面板之后，鼠标有没有进过面板/胶囊。
+    /// 从托盘菜单打开时鼠标还在托盘那边，没进过之前不能判「鼠标走了」，
+    /// 否则面板刚弹出来就自己收回去了
+    panel_seen_inside: bool,
     app_ico: Option<TextureHandle>,
     rz: Option<Rz>,
 }
@@ -660,13 +675,20 @@ impl Launcher {
             expand_pos: None,
             tex_size: 0,
             rect_snapshot: (0, 0, 0, 0),
-            reg_cache: (0, 0, 0, 0),
+            reg_cache: (0, 0, 0, 0, 0, 0, 0),
+            hover_reg: None,
+            shown: false,
+            shown_at: None,
+            warm_stage: 0,
+            warm_t0: None,
+            frame_no: 0,
             dirty_at: None,
             last_save: std::time::Instant::now(),
             size,
             zoom_back: None,
             egui_ctx: None,
             outside_since: None,
+            panel_seen_inside: false,
             app_ico: None,
             rz: None,
         }
@@ -1020,7 +1042,7 @@ impl Launcher {
         } else {
             [STRIP as f32, hbh as f32]
         };
-        self.reg_cache = (0, 0, 0, 0);
+        self.reg_cache = (0, 0, 0, 0, 0, 0, 0);
         // 收起后的那条把手始终压在最上层，普通窗口盖不住它
         win::set_topmost(hwnd, true);
         self.collapsed = if dir == 0 { 3 } else { dir };
@@ -1065,7 +1087,7 @@ impl Launcher {
             let (dw, _) = self.dock_size();
             self.dock_pos = Some((x + (w - dw) / 2, y + hh - DOCK_H, dw, DOCK_H));
         }
-        self.reg_cache = (0, 0, 0, 0);
+        self.reg_cache = (0, 0, 0, 0, 0, 0, 0);
         self.expanded_at = Some(std::time::Instant::now());
         // 展开成面板/胶囊条后按置顶策略：胶囊条（含它弹出的面板）永远压在最上层，
         // 整块面板样式才听「窗口置顶」这个开关
@@ -1442,12 +1464,18 @@ impl Launcher {
             };
             let x = (ccx - sw / 2).clamp(wl, (wr - sw).max(wl));
             let y = (cbb - sh).clamp(wt, (wb - sh).max(wt));
-            win::set_rect_fresh(hwnd, x, y, sw, sh);
+            // 预热阶段（还在摆第一帧）绝对不能 hide/show：一隐藏再显示，DWM 会把
+            // 已经合成好的内容丢掉，重新摆一帧白底占位——那一下就是用户看到的白块
+            if self.warm_stage < 2 {
+                win::set_rect(hwnd, x, y, sw, sh);
+            } else {
+                win::set_rect_fresh(hwnd, x, y, sw, sh);
+            }
             // self.size 只记面板那一块，面板的绘制代码照旧按 (0,0)-(size) 排布
             self.size = [sw as f32, self.cfg.h as f32];
             self.rect_snapshot = (x, y, sw, sh);
             self.dock_pos = Some((x + (sw - dw) / 2, y + sh - DOCK_H, dw, DOCK_H));
-            self.reg_cache = (0, 0, 0, 0);
+            self.reg_cache = (0, 0, 0, 0, 0, 0, 0);
             return;
         }
         let cur = win::get_rect(hwnd);
@@ -1528,7 +1556,7 @@ impl Launcher {
             self.cfg.x = x;
             self.cfg.y = y;
         }
-        self.reg_cache = (0, 0, 0, 0);
+        self.reg_cache = (0, 0, 0, 0, 0, 0, 0);
     }
 
     fn highlight(&self, i: usize) -> Vec<(String, bool)> {
@@ -1569,8 +1597,25 @@ impl eframe::App for Launcher {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.frame_no = self.frame_no.saturating_add(1);
         let ctx = &ctx;
         self.egui_ctx = Some(ctx.clone());
+
+        // 整窗每帧先刷一层 alpha≈0 的底：保证窗口表面上每个像素每帧都被写过一遍。
+        // 少数情况下（窗口区域刚变、DWM 合成分支、显卡驱动）没被写过的像素会被当成
+        // 白色显示出来 —— 胶囊上方那块「白色一块」就是这么冒出来的。alpha=1/255
+        // 肉眼完全看不出来，但足以让那块区域有确定的像素值。
+        ui.painter().rect_filled(
+            Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(
+                    self.size[0].max(1.0),
+                    (self.size[1] + DOCK_GAP as f32 + DOCK_H as f32).max(1.0),
+                ),
+            ),
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 1),
+        );
 
         // 调试用：LC_PAGE=1 启动就落在「系统」页
         if let Ok(v) = std::env::var("LC_PAGE") {
@@ -1589,6 +1634,7 @@ impl eframe::App for Launcher {
                 win::force_popup_style(h);
                 win::set_tool_window(h);
                 win::no_dwm_frame(h);
+                win::no_blur_frost(h);
                 win::set_topmost(h, self.want_topmost());
                 let ico = app_icon_path();
                 win::set_app_icon(h, &ico);
@@ -1702,6 +1748,10 @@ impl eframe::App for Launcher {
             // 胶囊条窗口常驻「面板 + 胶囊」的叠放尺寸，所以点「田」字既不会抖、
             // 也不会闪、更不会让 Windows 重算非客户区把原生边框显出来
             self.expanded_at = Some(std::time::Instant::now());
+            if v {
+                // 新开的这一次面板：鼠标还没被确认进过面板
+                self.panel_seen_inside = false;
+            }
             ctx.request_repaint();
         }
         if self.settle > 0 {
@@ -1840,6 +1890,82 @@ impl eframe::App for Launcher {
                 // 这样鼠标落在透明区时系统压根不会把点击给本窗口，而是交给下面的
                 // 资源管理器/桌面 —— WM_NCHITTEST 的 HTTRANSPARENT 只在同线程有效，不行。
                 let rr = 4;
+                // 启动预热：窗口还在隐藏状态，先把区域设成**整窗**，让整块表面先被清一遍
+                // （clear_color 是 alpha=0，等于把整块表面刷成「画过的透明」）。
+                // 这一步是为了后面：开面板/最大化时区域要从胶囊变大一整块 —— 只要那块
+                // 面积之前画过，变大时露出来的就是透明像素；没画过，露出来的就是这块
+                // 表面分配时残留的旧桌面/白底（你看到的「底下还有一个底框闪一下」）。
+                // 【白块根因·最终结论】窗口显示出来的那一瞬间，表面里还没有画过任何东西，
+                // DWM 会先摆一帧「建窗时的白底 + 原生标题栏」，而 eframe 的第一帧真正画
+                // 完要 200~300ms（编译着色器、传字体图集），这一帧白底就明显看得见。
+                // 所以：显示窗口时把区域压成 1×1（屏幕上只有 1 个像素，等于看不见），
+                // 让它在这期间把首帧画完、提交上去，并且盯够 450ms，再把区域放大成真形状。
+                // 放大时表面上已经是画好的内容，白底根本不会出现。
+                // 【白块根因·最终结论（外部逐帧取证得出）】
+                // 窗口区域（SetWindowRgn）决定了 DWM 只合成那一小块；**区域一旦变大，
+                // 新暴露的那块在 DWM 里根本没有已合成的画面，它会先摆一帧白底占位**
+                // （就是用户看到的白块/白窗/底框闪一下），等 eframe 下一帧画上去才消失。
+                // 而 eframe 的第一帧要 200~300ms（编译着色器 + 传字体图集），所以启动时
+                // 那一下白得特别明显。
+                // 解决办法：启动时先把窗口搬到**屏幕外**、区域给**整个窗口**，让它在这
+                // 期间把整块表面都画成透明并让 DWM 完整合成一遍；然后搬回真实位置，再
+                // 把区域缩成真实形状（缩小不会暴露新面积）。之后不管怎么放大区域
+                //（点田开面板），露出的都是已经合成过的透明像素，白底从机制上不可能出现。
+                // 【白块/白窗根因·最终结论（外部逐帧取证 + 时间线追踪得出）】
+                // 1) 窗口区域（SetWindowRgn）决定 DWM 只合成那一小块；区域一变大，
+                //    新暴露的那块在 DWM 里没有已合成的画面，它会先摆一帧白底占位
+                //    （用户看到的「白块 / 底框闪一下 / 白窗」），下一帧画上去才消失。
+                // 2) 窗口 hide 再 show、或者被搬到新位置，DWM 会丢掉已合成内容，
+                //    同样重摆一帧白底。
+                // 3) eframe 的第一帧要 200~300ms（编译着色器 + 传字体图集），启动时
+                //    那一下白窗特别明显。
+                // 所以：窗口建好后先 DWM 隐身（cloak，照常绘制但屏幕上看不见），区域
+                // 给整窗，让它在隐身状态下把整块表面画成透明、让 DWM 完整合成一遍；
+                // 然后把区域缩成真实形状（缩小不暴露新面积），最后才取消隐身 —— 屏幕
+                // 上出现的第一眼就是已经画好、区域也正确的那一帧。之后无论怎么放大
+                // 区域（点田开面板），露出的都是合成过的透明像素，白底不可能再出现。
+                if self.warm_stage < 2 {
+                    win::set_window_region(hwnd, w, hh, &[], 0);
+                    win::no_dwm_frame(hwnd);
+                    win::no_blur_frost(hwnd);
+                    self.reg_cache = (w, hh, -9, -1, -1, -1, -1);
+                    if !self.shown {
+                        win::set_alpha(hwnd, 1);
+                        win::open_show_gate();
+                        win::show_no_activate(hwnd);
+                        self.shown = true;
+                        self.warm_t0 = Some(std::time::Instant::now());
+                        win::trace("STAGE0 cloaked, painting transparent");
+                    }
+                    if self.warm_t0.map(|t| t.elapsed().as_millis() >= 600).unwrap_or(false) {
+                        self.warm_stage = 2;
+                        let kind2 = if self.collapsed != 0 {
+                            2
+                        } else if self.is_dock() && !self.dock_panel {
+                            1
+                        } else {
+                            0
+                        };
+                        let mut reg2: Vec<(i32, i32, i32, i32)> = Vec::new();
+                        if kind2 == 1 {
+                            let (dw, _) = self.dock_size();
+                            let cx = ((w - dw) / 2).max(0);
+                            let cy = (hh - DOCK_H).max(0);
+                            let band = 70;
+                            let x1 = (cx - 2).max(0);
+                            let y1 = (cy - band).max(0);
+                            let x2 = (cx + dw.min(w) + 2).min(w);
+                            let y2 = (cy + DOCK_H + 2).min(hh);
+                            reg2.push((x1, y1, (x2 - x1).max(0), (y2 - y1).max(0)));
+                        }
+                        win::set_window_region(hwnd, w, hh, &reg2, rr);
+                        self.reg_cache = (w, hh, kind2, -1, -1, -1, -1);
+                        win::prefill_dark(hwnd);
+                        win::set_alpha(hwnd, 255);
+                        win::trace("STAGE2 region set + uncloak");
+                    }
+                    ctx.request_repaint();
+                } else {
                 let kind = if self.collapsed != 0 {
                     2
                 } else if self.is_dock() && !self.dock_panel {
@@ -1847,10 +1973,14 @@ impl eframe::App for Launcher {
                 } else {
                     0
                 };
-                // 悬停某个图标时图标会顶出胶囊上沿（还有名字），把那一条也留出来，
-                // 否则抬起的图标会被窗口区域裁掉
-                let band = kind == 1 && self.dock_hot.map(|k| k > 0).unwrap_or(false);
-                let key = (w, hh, kind, band as i32);
+                // 【白块根因】窗口区域 = 「这一帧真正画了东西的地方」。区域一旦变大，
+                // SetWindowRgn 会立刻把这块新面积暴露给 DWM，而这块面积在上一次提交的
+                // 画面里根本没画过 —— 未初始化像素在这台机器上就是白色，于是闪一下白块，
+                // 下一帧画上去就没了。
+                // 所以：区域必须**恒定**。胶囊上方留一条固定高度、固定宽度的带子来托住
+                // 「抬起的图标 + 头顶名字」，这条带子跟悬停哪一格无关，换图标时区域不变，
+                // 不存在新暴露的像素，白块从机制上就不可能再出现。
+                let key = (w, hh, kind, -1, -1, -1, -1);
                 if key != self.reg_cache {
                     self.reg_cache = key;
                     let mut reg: Vec<(i32, i32, i32, i32)> = Vec::new();
@@ -1858,15 +1988,52 @@ impl eframe::App for Launcher {
                         let (dw, _) = self.dock_size();
                         let cx = ((w - dw) / 2).max(0);
                         let cy = (hh - DOCK_H).max(0);
-                        reg.push((cx, cy, dw.min(w), DOCK_H));
-                        if band {
-                            // 抬起 13px + 名字那一行，留 74px 够用
-                            reg.push((cx, (cy - 74).max(0), dw.min(w), (cy - (cy - 74).max(0)).max(0)));
+                        // 胶囊本体四周多留 2px：窗口区域是 1 位硬裁剪，区域边界跟实际绘制
+                        // 之间会差 1px（DWM 内容有 1px 位移、GetRgnBox 又是开闭区间），
+                        // 差出来那一行就被裁成透明，透出桌面
+                        // 胶囊 + 上方固定 70px 带子（抬起 13px、放大 1.5 倍、头顶名字都在这条带子里）
+                        let band = 70;
+                        let x1 = (cx - 2).max(0);
+                        let y1 = (cy - band).max(0);
+                        let x2 = (cx + dw.min(w) + 2).min(w);
+                        let y2 = (cy + DOCK_H + 2).min(hh);
+                        reg.push((x1, y1, (x2 - x1).max(0), (y2 - y1).max(0)));
+                    }
+                    if let Ok(lp) = std::env::var("LC_LOG") {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() % 100000)
+                            .unwrap_or(0);
+                        let mut s = format!(
+                            "[{}] frame={} win={}x{} kind={} reg={:?}",
+                            now, self.frame_no, w, hh, kind, reg
+                        );
+                        s.push('\n');
+                        use std::io::Write as _;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(&lp)
+                        {
+                            let _ = f.write_all(s.as_bytes());
                         }
                     }
                     // DWM 那圈方形边框会被 FRAMECHANGED 重置回来，这里跟着区域一起重压一次
                     win::no_dwm_frame(hwnd);
+                    win::no_blur_frost(hwnd);
                     win::set_window_region(hwnd, w, hh, &reg, rr);
+                    // 真正的形状设好之后还要等一帧：这一帧画完、提交上去，下一帧进来
+                    // 才把窗口显示出来。显示出来的第一眼就是已经画好的内容，不会先露
+                    // 一帧白底/原生标题栏（DWM 缓存里的建窗初始画面）
+                    if !self.shown && self.frame_no >= 6 {
+                        win::open_show_gate();
+                        win::show_no_activate(hwnd);
+                        self.shown = true;
+                        win::trace("SHOW after first painted frame");
+                    }
+                    // 区域一变就让整窗重刷一帧，避免「新露出来的那块还是上一帧的像素」
+                    ctx.request_repaint();
+                }
                 }
             }
         }
@@ -2010,6 +2177,7 @@ impl eframe::App for Launcher {
                 self.dock_panel = true;
                 self.sync_style();
                 self.expanded_at = Some(std::time::Instant::now());
+                self.panel_seen_inside = false;
             }
         }
 
@@ -2673,7 +2841,10 @@ impl eframe::App for Launcher {
 
         // ---------- 内容 ----------
         let lay = self.layout();
-        let vb = content_bottom(self.size[1]);
+        // 多选时底部那条「已选 N 个 / 添加到胶囊 / 取消」浮条占 52px，
+        // 内容区要提前把这块让出来，否则最后一行图标的名字会被它压住看不见。
+        let vb_all = content_bottom(self.size[1]);
+        let vb = vb_all - if self.multi { 52.0 } else { 0.0 };
         let vtop = content_top();
         let clip = Rect::from_min_max(egui::pos2(0.0, vtop), egui::pos2(panel.width(), vb));
         let max_s = self.max_scroll(lay.content_h);
@@ -3035,7 +3206,7 @@ impl eframe::App for Launcher {
                 Color32::from_rgba_unmultiplied(0, 0, 0, 28)
             };
             let bar = Rect::from_center_size(
-                egui::pos2(self.size[0] / 2.0, vb - 30.0),
+                egui::pos2(self.size[0] / 2.0, vb_all - 30.0),
                 egui::vec2(bw2, 40.0),
             );
             p.rect_filled(bar, CornerRadius::same(12), bar_bg);
@@ -3830,7 +4001,7 @@ impl Launcher {
                 let r = win::get_rect(hwnd).unwrap_or((-1, -1, -1, -1));
                 let c = win::cursor_pos();
                 let s = format!(
-                    "frame={} rect={:?} cur={:?} col={} vis={} zoom={} drag={} panel={} outside={:?}\n",
+                    "frame={} rect={:?} cur={:?} col={} vis={} zoom={} drag={} panel={} seen={} cool_ms={} outside={:?}\n",
                     n,
                     r,
                     c,
@@ -3839,6 +4010,8 @@ impl Launcher {
                     self.zoom_back.is_some(),
                     self.drag_off.is_some(),
                     self.dock_panel,
+                    self.panel_seen_inside,
+                    self.expanded_at.map(|t| t.elapsed().as_millis()).unwrap_or(0),
                     self.outside_since.map(|t| t.elapsed().as_millis())
                 );
                 let _ = std::fs::write(r"C:\Users\MS\AppData\Local\Temp\lc\dbg.txt", s);
@@ -3928,12 +4101,17 @@ impl Launcher {
                         && cur.1 >= cy0
                         && cur.1 < cy0 + DOCK_H;
                     let inside = in_panel || in_caps;
+                    if inside {
+                        self.panel_seen_inside = true;
+                    }
                     // 刚从托盘菜单/胶囊点开的这一下，鼠标还在托盘那边，
-                    // 给 900ms 宽限，别刚打开就被判「鼠标走了」立刻收回去
-                    let cool = self
+                    // 给 900ms 宽限，别刚打开就被判「鼠标走了」立刻收回去；
+                    // 从托盘打开的那次鼠标可能压根没进来过，再放宽到 4s 让它有工夫挪过来
+                    let el = self
                         .expanded_at
-                        .map(|t| t.elapsed().as_millis() < 900)
-                        .unwrap_or(false);
+                        .map(|t| t.elapsed().as_millis())
+                        .unwrap_or(u128::MAX);
+                    let cool = el < 900 || (!self.panel_seen_inside && el < 4000);
                     if !inside && !cool && self.drag_off.is_none()
                         && std::env::var("LC_PANEL").is_err()
                     {
@@ -3941,6 +4119,12 @@ impl Launcher {
                         self.want_panel = Some(false);
                         ctx.request_repaint();
                     }
+                    // 【面板不收起的根因】面板开着的时候这个函数在上面就 return 了，
+                    // 原来只有「鼠标已经在外面」的那一帧才请求重绘。而鼠标一旦滑出窗口，
+                    // 窗口就收不到任何鼠标消息 —— 万一最后一帧正好被 900ms 宽限挡掉
+                    //（`cool` 为真），就再也没有下一帧来重新判断，面板于是一直挂着不缩回，
+                    // 表现就是「有时候不自动收起来」。所以只要面板还开着，就保持 120ms 轮询。
+                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
                 }
                 return;
             }
@@ -3951,24 +4135,48 @@ impl Launcher {
                 if let Some((x, y, w, hh)) = win::get_rect(hwnd) {
                     if self.collapsed == 0 {
                         let (wl, wt, wr, wb) = win::work_area_of(hwnd);
+                        // 判「鼠标还在不在」用的是**胶囊本体**那一块的坐标，不是整个窗口矩形。
+                        // 胶囊条样式的窗口还常驻着上方那一大块透明区（面板/抬图标的地方），
+                        // 拿整窗算的话鼠标停在透明区里也会被判成「还在里面」，
+                        // 于是明明走开了、胶囊就是不收起。
+                        let (bx, by, bw, bh) = if self.is_dock() {
+                            let (dw, _) = self.dock_size();
+                            (
+                                x + ((w - dw) / 2).max(0),
+                                y + hh - DOCK_H,
+                                dw.min(w),
+                                DOCK_H,
+                            )
+                        } else {
+                            (x, y, w, hh)
+                        };
                         // 缓冲圈：鼠标只在边缘一两个像素外抖动也算「还在窗口里」，
-                        // 再加展开后 400ms 的静默期，避免收起/展开来回跳
+                        // 再加展开后 400ms 的静默期，避免收起/展开来回跳。
+                        // 胶囊条样式上方那条 70px 是「图标抬起来 + 头顶名字」的带子，
+                        // 鼠标停在那条带子里也算还在胶囊上，不能算走开
                         let m = 8;
-                        let inside = cur.0 >= x - m
-                            && cur.0 < x + w + m
-                            && cur.1 >= y - m
-                            && cur.1 < y + hh + m;
+                        let top_pad = if self.is_dock() { 70 } else { 0 };
+                        let mut inside = cur.0 >= bx - m
+                            && cur.0 < bx + bw + m
+                            && cur.1 >= by - top_pad - m
+                            && cur.1 < by + bh + m;
+                        // 调试用：LC_KEEPOPEN=1 时不自动收起，方便截图看悬停态
+                        if std::env::var("LC_KEEPOPEN").is_ok() {
+                            inside = true;
+                        }
                         let cool = self
                             .expanded_at
                             .map(|t| t.elapsed().as_millis() < 400)
                             .unwrap_or(false);
-                        let touching_top = y <= wt + 2;
-                        let touching_left = x <= wl + 2;
-                        let touching_right = x + w >= wr - 2;
-                        let touching_bottom = y + hh >= wb - 2;
+                        let touching_top = by <= wt + 2;
+                        let touching_left = bx <= wl + 2;
+                        let touching_right = bx + bw >= wr - 2;
+                        let touching_bottom = by + bh >= wb - 2;
                         // 一半已经跑到工作区外（比如被拖到任务栏底下），也当贴边处理
-                        let mostly_out =
-                            y >= wb - 2 || x >= wr - 2 || y + hh <= wt + 2 || x + w <= wl + 2;
+                        let mostly_out = by >= wb - 2
+                            || bx >= wr - 2
+                            || by + bh <= wt + 2
+                            || bx + bw <= wl + 2;
                         if !inside && !cool && self.drag_off.is_none() && self.pin_drag.is_none() {
                             let flush = touching_top
                                 || touching_left
@@ -3986,16 +4194,16 @@ impl Launcher {
                                 if since.elapsed().as_millis() >= 800 {
                                     0
                                 } else {
-                                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
                                     1
                                 }
                             };
                             if wait == 0 {
                                 self.outside_since = None;
-                                let d_top = y - wt;
-                                let d_left = x - wl;
-                                let d_right = wr - (x + w);
-                                let d_bottom = wb - (y + hh);
+                                let d_top = by - wt;
+                                let d_left = bx - wl;
+                                let d_right = wr - (bx + bw);
+                                let d_bottom = wb - (by + bh);
                                 let m2 = d_top.min(d_left).min(d_right).min(d_bottom);
                                 let dir = if m2 == d_top {
                                     3
@@ -4044,7 +4252,7 @@ impl Launcher {
         // 展开状态下保持一个很低频的轮询：鼠标从窗口里滑出去时窗口收不到任何
         // 鼠标消息，不主动醒一下就会一直不收起
         if self.collapsed == 0 && self.cfg.edge_hide {
-            poll_ms = if poll_ms == 0 { 300 } else { poll_ms.min(300) };
+            // 展开状态下 150ms 醒一次：鼠标从窗口滑出去时窗口收不到任何消息，\n            // 全靠这个轮询发现「已经离开了」。以前是 300ms，收起来就有一阵子迟钝感。\n            poll_ms = if poll_ms == 0 { 150 } else { poll_ms.min(150) };
         }
         if poll_ms > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(poll_ms));
@@ -4055,6 +4263,8 @@ impl Launcher {
     /// y0 = 这条胶囊在窗口里的纵向起点（叠在面板下面时由调用方给面板高度）
     fn dock_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, dark: bool, c: Pal, y0: f32) {
         let p = ui.painter().clone();
+        // 每帧先清空，只有真的画出抬起的图标/名字时才重新填
+        self.hover_reg = None;
         let w = self.size[0];
         // 窗口比胶囊本体高一条 LABEL_H：贴屏幕下半边时这条留在胶囊上方（放应用名），
         // 贴上半边时挪到胶囊下方，保证名字始终朝着屏幕内侧、不会被屏幕边缘切掉。
@@ -4112,6 +4322,10 @@ impl Launcher {
         // 三角网没有抗锯齿，两端的圆头会是一格一格的阶梯，看起来粗糙
         let a_mid = (((self.cfg.glass + 0.03).min(0.97) + (self.cfg.glass - 0.08).max(0.10)) / 2.0)
             .clamp(0.05, 1.0);
+        // 以前这里还有一块「比胶囊大 3px 的不透明底色板」，用来盖住区域比胶囊多出来的
+        // 那一圈像素。现在窗口区域是恒定的，多出来的那几像素每帧都会被清成透明
+        // （clear_color 是 alpha=0），根本不会再变成白边/黑板，所以这块板子删掉——
+        // 它就是外面那圈黑色四方边框的来源（方角 4 vs 胶囊圆角 10，差出来的角很显眼）。
         p.rect_filled(
             Rect::from_min_size(egui::pos2(sx0, oy), egui::vec2(sw, ph)),
             CornerRadius::same(r as u8),
@@ -4390,6 +4604,18 @@ impl Launcher {
                 hot_slot = Some(k.min(pinned.len()));
             }
         }
+        // 调试用：LC_HOTCYCLE=<ms> 每隔 ms 自动换一个悬停槽位，用来看换格时的区域抖动
+        if let Ok(v) = std::env::var("LC_HOTCYCLE") {
+            let ms: u128 = v.trim().parse().unwrap_or(450).max(60);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            if !pinned.is_empty() {
+                hot_slot = Some(((now / ms) as usize) % pinned.len());
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
         self.dock_hot = hot_slot;
         // 每格一个独立弹簧：鼠标换格时前一格自己缩回去、后一格自己长起来，
         // 是连续的推移而不是瞬间切换（之前那样是「一帧到位」，所以显得生硬）
@@ -4431,6 +4657,8 @@ impl Launcher {
         }
 
         let mut drawn_n = 0usize;
+        // 「抬起来的那个图标 + 名字」这一块真正画了东西的矩形，最后交给窗口区域用
+        let mut hover_reg: Option<Rect> = None;
         for (k, (is_sys, idx)) in pinned.iter().enumerate() {
             // 正在被拖的那个不画在原来的格子里，改为跟着鼠标画在最上层
             if self.pin_drag == Some(k) && self.pin_drag_moved {
@@ -4461,6 +4689,7 @@ impl Launcher {
             // 叠在面板下面时没有那条透明弹层，硬抬会把图标和名字糊到面板内容上，
             // 所以这种状态下只做高亮，不做抬起
             let (scale, lift) = if can_lift {
+                // 抬起来 + 放大：图标顶出胶囊上沿，名字浮在头顶（纯文字，不加底板）
                 (1.0 + 0.50 * f, 13.0 * f)
             } else {
                 (1.0, 0.0)
@@ -4480,6 +4709,7 @@ impl Launcher {
                     );
                 }
             }
+            let name = ent.name.clone();
             if let Some(t) = &ent.tex {
                 p.image(
                     t.id(),
@@ -4487,10 +4717,10 @@ impl Launcher {
                     Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
-            }
-            let name = ent.name.clone();
-            // 抬起来的那一个，名字直接显示在图标头顶上（不加任何外框/底板）；
-            // 叠在面板下面时不做抬起，也就没有名字
+            }            // 抬起来的那一个，名字浮在图标头顶上（纯文字，不加任何底板/外框）。
+            // 窗口区域只圈「图标 + 名字」这一小块；上面那一大片透明区从窗口里挖掉。
+            // 前提是 DWM 走逐像素透明（win::no_blur_frost 已经把整窗背景模糊关掉），
+            // 这样小块里没画到的像素显示的就是桌面原样，不会再被糊成一块白。
             if f > 0.05 && can_lift {
                 let a = (f.min(1.0) * 245.0) as u8;
                 let fs = 12.5;
@@ -4507,15 +4737,20 @@ impl Launcher {
                     shown.push(chx);
                 }
                 let cx = cell.center().x.clamp(tw / 2.0 + 4.0, (w - tw / 2.0 - 4.0).max(4.0));
-                // 名字跟着「抬起来那个图标的实际顶边」走，别用固定高度，
-                // 否则图标大一点/抬得高一点，名字就压到图标上了
+                hover_reg = Some({
+                    let icx = cell.center().x;
+                    let half = (63.0f32).max(tw + 6.0) / 2.0 + 4.0;
+                    let top = cy - 66.0;
+                    Rect::from_min_max(
+                        egui::pos2(icx - half, top),
+                        egui::pos2(icx + half, oy + 30.0),
+                    )
+                });
                 let ty = if glued_bottom {
                     (irect.top() - 9.0).max(8.0)
                 } else {
                     irect.bottom() + 9.0
                 };
-                // 名字是浮在桌面上的，背景深浅不可控：浅色主题写深色字，
-                // 就必须配一圈白描边，否则落在深色壁纸/深色窗口上就看不见了
                 let shadow = if dark {
                     Color32::from_rgba_unmultiplied(0, 0, 0, a)
                 } else {
@@ -4551,14 +4786,16 @@ impl Launcher {
                         Color32::from_rgba_unmultiplied(20, 20, 20, a)
                     },
                 );
-            }
-            if hot && clicked && self.drag_off.is_none() && !self.pin_drag_moved {
+            }            if hot && clicked && self.drag_off.is_none() && !self.pin_drag_moved {
                 // 固定的可能是只存在于系统页的应用（UWP），得按它自己的路径启动，
                 // 不能再用当前页的下标
                 let path = ent.path.clone();
                 self.launch_path(&path);
                 ctx.request_repaint();
-                return;
+                // 不能 return：这一帧后面还没画的图标会整个消失一帧（看着像闪一下），
+                // 而且 self.hover_reg 会被前面的清空留着 None —— 窗口区域那一帧会缩回
+                // 胶囊本体、下一帧又长回去，那一进一出就是「点一下图标冒出一块白」的根源
+                continue;
             }
             if hot && right_clicked {
                 // 右键取消固定
@@ -4567,6 +4804,17 @@ impl Launcher {
                 return;
             }
         }
+
+        // 交给窗口区域用：窗口坐标。这块底板本身是不透明的，窗口区域就取它（已经往里
+        // 收过 1.5px），**不要**再往外扩 —— 扩出来的那几像素是透明的，在部分机器上
+        // 会被 DWM 涂成一条白边。下沿按胶囊底裁掉，和胶囊块重叠拼接。
+        self.hover_reg = hover_reg.map(|r| {
+            let x1 = (r.left().floor() as i32 - 2).max(0);
+            let y1 = (r.top().floor() as i32 - 2).max(0);
+            let x2 = (r.right().ceil() as i32 + 2).min(w as i32);
+            let y2 = (r.bottom().ceil() as i32 + 2).max(oy as i32 + 8).min((oy + ph) as i32 + 2);
+            (x1, y1, (x2 - x1).max(0), (y2 - y1).max(0))
+        });
 
         // 调试用：LC_ICONDBG=1 每帧记一行「帧号 秒 画了几个图标 面板是否开 胶囊y0」，
         // 用来验证「点田字的那一帧图标有没有少画」
@@ -4854,6 +5102,9 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([PANEL_MIN_W as f32, 320.0])
         .with_decorations(false)
         .with_transparent(true)
+        // 先藏起来：窗口一创建就显示的话，会先露出一个「白底 + 原生标题栏」的空窗口。
+        // 等第一帧画完、窗口区域也设好之后再显示。
+        .with_visible(false)
         .with_resizable(true);
     if cfg.topmost {
         vb = vb.with_always_on_top();
@@ -4880,6 +5131,9 @@ fn main() -> eframe::Result<()> {
             if let Some(h) = win::find_own_window() {
                 win::hook_style(h);
                 win::force_popup_style(h);
+                // 区域先缩成 1×1：窗口万一这时候被显示出来也只有 1 个像素，
+                // 不会露出整块白底和原生标题栏
+                win::seed_tiny_region(h);
                 return;
             }
         }

@@ -17,7 +17,10 @@ use windows::Win32::System::Registry::{
     RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ,
 };
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Dwm::{
+    DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWM_BLURBEHIND, DWM_BB_BLURREGION,
+    DWM_BB_ENABLE, DWMWINDOWATTRIBUTE,
+};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, MonitorFromPoint,
     MonitorFromWindow, SetWindowRgn, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, RGN_OR,
@@ -38,8 +41,67 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_WNDPROC, WNDPROC, CallWindowProcW, DefWindowProcW, GetWindowThreadProcessId,
 };
 use windows::Win32::Graphics::Gdi::{
-    RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+    CreateSolidBrush, RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
 };
+
+/// 用 GDI 直接往窗口表面刷一层深色。
+/// DWM 在「窗口刚显示 / 区域刚变大 / 刚取消隐身」那一帧摆的白底占位，其实就是
+/// 窗口表面里还没有画面的部分（默认是白的）。这里提前把整块表面用深色填掉，
+/// 那一下占位就变成深色块，贴在深色胶囊/面板上肉眼基本看不出来。
+pub fn prefill_dark(hwnd: HWND) {
+    unsafe {
+        use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HBRUSH};
+        use windows::Win32::Graphics::Gdi::GetDC;
+        use windows::Win32::Foundation::RECT as FRECT;
+        let mut rc = FRECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_err() {
+            return;
+        }
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        let dc = GetDC(Some(hwnd));
+        if dc.is_invalid() {
+            return;
+        }
+        let br: HBRUSH = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x001E160E));
+        let fill = FRECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let _ = FillRect(dc, &fill, br);
+        let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(br.0));
+        let _ = windows::Win32::Graphics::Gdi::ReleaseDC(Some(hwnd), dc);
+        trace("PREFILL dark");
+    }
+}
+
+/// 把窗口类的背景刷换成深色。
+/// 起因：DWM 在「窗口刚显示 / 区域刚变大 / 刚取消 DWM 隐身」的那一帧，
+/// 会先用窗口类的背景刷（默认是白色）填一遍占位画面 —— 用户看到的就是白块/白窗。
+/// 换成和胶囊同一档深色之后，这一帧占位就是深色块，贴在胶囊/面板上几乎看不出来。
+pub fn set_dark_class_brush(hwnd: HWND) {
+    unsafe {
+        let r = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x001E160E)); // RGB(14,22,30)
+        if !r.is_invalid() {
+            // GCLP_HBRBACKGROUND = -10
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetClassLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GET_CLASS_LONG_INDEX(-10),
+                r.0 as isize,
+            );
+            trace("DARK CLASS BRUSH set");
+        }
+    }
+}
+
+/// 显示窗口但不抢焦点（启动完成后再露出来用）
+pub fn show_no_activate(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
 
 pub fn show(hwnd: HWND) {
     unsafe {
@@ -68,9 +130,19 @@ pub fn set_rect(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
 /// （分层窗口挪走/改尺寸后，它让出来的那块桌面不一定马上重画，就留下「鬼影」；
 /// 用户看到的现象就是「胶囊条显示时底下还有一条把手」）。
 pub fn set_rect_fresh(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
+    trace(&format!("SETRECTFRESH {x},{y} {w}x{h} vis={}", unsafe {
+        IsWindowVisible(hwnd).as_bool()
+    }));
     unsafe {
         let mut old = RECT::default();
         let had_old = GetWindowRect(hwnd, &mut old).is_ok();
+        // 位置尺寸都没变就别折腾：hide/show 一次会让 DWM 丢掉已合成内容，闪一帧白
+        if old.left == x && old.top == y && old.right - old.left == w && old.bottom - old.top == h {
+            return;
+        }
+        // 关键：启动阶段窗口还是隐藏的（预热中），这里绝不能顺手把它显示出来，
+        // 否则会先闪一个「白底 + 原生标题栏」的空窗口
+        let was_vis = IsWindowVisible(hwnd).as_bool();
         // 先藏起来再改尺寸：尺寸是一步步改的，藏着改就不会出现「胶囊先被拉成新
         // 宽度、内容还没跟上」的中间帧（用户看到的就是胶囊条在抖）。
         // 标题栏样式位已经在 force_popup_style 里摘干净了，所以这一步不会再
@@ -92,16 +164,21 @@ pub fn set_rect_fresh(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
                 None,
                 Some(&old),
                 None,
-                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW,
             );
         }
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = RedrawWindow(
-            Some(hwnd),
-            None,
-            None,
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-        );
+        // 只有本来就在屏幕上的窗口才需要重新显示；隐藏中的（启动预热）保持隐藏，
+        // 等 ui() 里画完第一帧、把区域设好之后再 show_no_activate
+        if was_vis {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // 不带 RDW_ERASE：一擦背景就会走 WM_ERASEBKGND，那一下就是白块
+            let _ = RedrawWindow(
+                Some(hwnd),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
     }
 }
 
@@ -215,6 +292,51 @@ struct StyleChanging {
 
 const WM_STYLECHANGING_MSG: u32 = 0x007C;
 
+static TRACE_T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// 调试追踪：LC_TRACE=<文件> 时把窗口消息/关键动作按毫秒记下来
+pub fn trace(msg: &str) {
+    use std::io::Write;
+    let path = match std::env::var("LC_TRACE") {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let t0 = TRACE_T0.get_or_init(std::time::Instant::now);
+    let ms = t0.elapsed().as_millis();
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[{ms:6}] {msg}");
+    }
+}
+
+/// 显示闸门：0 = 还没准备好，任何「显示窗口」的请求都挡回去；
+/// 1 = 允许显示。winit/eframe 在建好窗口后会自己 ShowWindow 一次，
+/// 那时第一帧还没画，屏幕上就是一个白底空窗（还带原生标题栏）。用闸门挡住。
+static SHOW_GATE: AtomicIsize = AtomicIsize::new(0);
+
+static SEEDED: AtomicIsize = AtomicIsize::new(0);
+
+/// 建窗时立刻把窗口区域缩成 1×1 的一小点（只做一次）。
+/// 这样 winit 自己 ShowWindow 的那一刻窗口在屏幕上也只占 1 个像素，
+/// 什么白底、什么原生标题栏都露不出来；等 ui() 画过几帧以后再放大到真形状，
+/// 那时表面上已经是画过的透明像素了。
+pub fn seed_tiny_region(hwnd: HWND) {
+    if SEEDED.swap(1, Ordering::SeqCst) != 0 {
+        return;
+    }
+    if let Some((_, _, w, h)) = get_rect(hwnd) {
+        set_window_region(hwnd, w, h, &[(0, 0, 1, 1)], 0);
+        trace(&format!("SEED 1x1 win={w}x{h}"));
+    }
+}
+
+pub fn open_show_gate() {
+    SHOW_GATE.store(1, Ordering::SeqCst);
+}
+
 fn dbg(msg: &str) {
     use std::io::Write;
     if std::env::var("LC_STYLEDBG").is_err() {
@@ -233,6 +355,10 @@ fn dbg(msg: &str) {
 /// 之前是每帧事后摘掉，但改尺寸那一帧里 Windows 已经先按带标题栏的样式把
 /// 非客户区算/画了一遍（用户看到的就是点一次「田」字，窗口抖一下、上面冒出一条
 /// 『启动器』标题栏）。这里在样式还没落地时就把位抹掉，那一帧就不会有标题栏。
+const WM_ERASEBKGND_MSG: u32 = 0x0014;
+const WM_NCPAINT_MSG: u32 = 0x0085;
+const WM_NCLBUTTONDOWN_MSG: u32 = 0x00A1;
+
 unsafe extern "system" fn launcher_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -255,6 +381,37 @@ unsafe extern "system" fn launcher_wndproc(
                 dbg(&format!("STRIP old=0x{old:08X} new=0x{new:08X}"));
                 new &= !frame;
                 std::ptr::write_unaligned(p.add(1), new);
+            }
+        }
+        if msg == 0x0018 && w.0 != 0 && SHOW_GATE.load(Ordering::SeqCst) == 0 {
+            // 闸门关着：先把整体 alpha 压到看不见，再把窗口藏回去，等于没显示过
+            trace("GATE hide (blocked show)");
+            set_alpha(hwnd, 1);
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            return LRESULT(0);
+        }
+        match msg {
+            0x0018 => trace(&format!("MSG SHOWWINDOW w={}", w.0)),
+            0x0014 => trace("MSG ERASEBKGND"),
+            0x0085 => trace("MSG NCPAINT"),
+            0x0047 => trace("MSG WINDOWPOSCHANGED"),
+            0x007C => trace(&format!("MSG STYLECHANGING styleNew=0x{:08X}", std::ptr::read_unaligned((l.0 as *const u32).add(1)))),
+            0x007D => trace(&format!("MSG STYLECHANGED styleNew=0x{:08X}", std::ptr::read_unaligned((l.0 as *const u32).add(1)))),
+            0x0083 => trace("MSG NCCALCSIZE"),
+            0x0005 => trace("MSG SIZE"),
+            0x000F => trace("MSG PAINT"),
+            0x0010 => trace("MSG CLOSE"),
+            0x0086 => trace("MSG ACTIVATE"),
+            _ => {}
+        }
+        if msg == WM_ERASEBKGND_MSG {
+            // 背景一律不擦：窗口类的背景刷是白色的，交给它擦就是用户看到的白块/白窗
+            return LRESULT(1);
+        }
+        if msg == WM_NCLBUTTONDOWN_MSG || msg == WM_NCPAINT_MSG {
+            // 非客户区（理论上没有，但 DWM 偶尔还是会走一趟）也不用系统画
+            if msg == WM_NCPAINT_MSG {
+                return LRESULT(0);
             }
         }
         if msg == WM_NCHITTEST_MSG {
@@ -342,6 +499,12 @@ pub fn hook_style(hwnd: HWND) {
         // 先把原窗口过程记下来，再挂自己的，避免中间有消息进来时找不到下游
         OLD_WNDPROC.store(cur, Ordering::SeqCst);
         let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ours);
+        set_dark_class_brush(hwnd);
+        // 装钩子的这一刻就把窗口做成「不可见的分层窗口」+ 1×1 区域：
+        // 这是我们在自己线程上能拿到 hwnd 的最早时刻，之后无论 winit 还是别的
+        // 东西去 ShowWindow，屏幕上都不会先冒出一块白底
+        set_alpha(hwnd, 1);
+        seed_tiny_region(hwnd);
         dbg(&format!("HOOK installed old=0x{cur:08X}"));
     }
 }
@@ -361,6 +524,7 @@ pub fn force_popup_style(hwnd: HWND) {
             | WS_MINIMIZEBOX.0
             | WS_MAXIMIZEBOX.0) as isize;
         if st & frame != 0 {
+            trace(&format!("STRIPSTYLE old=0x{:08X}", st));
             SetWindowLongPtrW(hwnd, GWL_STYLE, st & !frame);
             // 只在真的改了样式位时刷一次非客户区；改完就不再有标题栏可画
             let _ = SetWindowPos(
@@ -398,11 +562,101 @@ pub fn ensure_tool_window(hwnd: HWND) {
             );
             // 这里不隐藏窗口，避免偶发把面板藏起来；摘按钮交给 ITaskbarList
             taskbar_delete_tab(hwnd);
-            let _ = ShowWindow(hwnd, SHOW_WINDOW_CMD(8)); // SW_SHOWNA
+            // 只有已经显示过的窗口才需要再确认一次显示状态。
+            // 隐藏中的（启动预热阶段）绝不能在这里被显示出来，否则第一帧还没画，
+            // 屏幕上就是一个「白底 + 原生标题栏」的空窗口
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SHOW_WINDOW_CMD(8)); // SW_SHOWNA
+            }
+            trace("ENSURE_TOOL_WINDOW style/ex changed");
         }
     }
 }
 
+
+/// DWM 隐身（cloak）：窗口照常绘制、照常合成，但屏幕上完全不显示。
+/// 用来在「搬到位、把内容画好」的过程中藏住窗口，搬完再取消隐身，
+/// 屏幕上第一眼看到的就是画好的内容（不会先闪一帧白底占位）。
+pub fn set_cloak(hwnd: HWND, on: bool) {
+    unsafe {
+        let v: i32 = if on { 1 } else { 0 };
+        // DWMWA_CLOAK = 13
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(13),
+            &v as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        trace(&format!("CLOAK {on}"));
+    }
+}
+
+/// 用「分层窗口 + 整窗 alpha」当作显示开关。
+///
+/// 为什么不用 DWM cloak：实测 cloak 期间 DWM 根本不去取窗口的新画面，一取消隐身
+/// 它把**建窗那一刻**缓存的旧快照摆出来 —— 用户看到的就是一块白色、还带着原生
+/// 「启动器」标题栏的空窗，而且能挂 100 多毫秒才被新帧顶掉。
+/// 分层窗口不一样：alpha 一直是有效属性，窗口每帧都照常被合成，只是整体乘一个
+/// 透明系数。alpha 很小时屏幕上完全看不见（但画面在正常刷新），等画好了把 alpha
+/// 提到 255，屏幕上出现的就是当前这一帧真实内容，不存在旧快照。
+pub fn set_alpha(hwnd: HWND, a: u8) {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetLayeredWindowAttributes, LWA_ALPHA, WS_EX_LAYERED,
+        };
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if a >= 255 {
+            // 预热结束：把分层属性摘掉。LWA_ALPHA 会让系统忽略逐像素 alpha，
+            // 窗口里没画到的地方就变成一块浅色底（胶囊上下的浅灰带/白块）。
+            // 摘掉之后恢复 GL 表面的逐像素透明，跟以前一样。
+            if ex & (WS_EX_LAYERED.0 as isize) != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), 255, LWA_ALPHA);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+                // 扩展样式改完要作废一次边框缓存才会真正生效（这里样式位里已经没有
+                // 标题栏可画，FRAMECHANGED 不会让原生标题栏回来）
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            trace("ALPHA restore (layered off)");
+            return;
+        }
+        if ex & (WS_EX_LAYERED.0 as isize) == 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, windows::Win32::Foundation::COLORREF(0), a, LWA_ALPHA);
+        trace(&format!("ALPHA {a}"));
+    }
+}
+
+/// 让窗口回到「纯逐像素透明」：不要背景模糊、也不要亚克力/毛玻璃。
+///
+/// 关键点（微软 DWM 文档）：给 DwmEnableBlurBehindWindow 传一个**有效的模糊区域**时，
+/// 只有那块区域被模糊，其余部分走窗口自己的 alpha 通道 —— 也就是真正的逐像素透明。
+/// 所以这里传一个 1x1 的极小区域：没有可见的模糊，但 alpha 通道完全生效，
+/// 透明像素显示的就是桌面原样（而不是被糊成一层白/灰）。
+/// 之前试过 0x0 的区域，那等于无效区域，系统按「整窗模糊」处理，所以反而更灰。
+pub fn no_blur_frost(hwnd: HWND) {
+    unsafe {
+        let tiny = CreateRectRgn(0, 0, 1, 1);
+        let bb = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+            fEnable: BOOL(1),
+            hRgnBlur: tiny,
+            fTransitionOnMaximized: BOOL(0),
+        };
+        let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+        if !tiny.is_invalid() {
+            let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ(tiny.0));
+        }
+    }
+}
 /// 去掉 DWM 给窗口自己画的那圈边框和圆角
 /// （否则窗口的方形边框会在四角露出一条和面板圆角不同半径的弧线）
 pub fn no_dwm_frame(hwnd: HWND) {
@@ -438,6 +692,9 @@ pub fn no_dwm_frame(hwnd: HWND) {
 ///
 /// rects 为空 = 整个窗口都算（面板打开时用）。
 pub fn set_window_region(hwnd: HWND, w: i32, h: i32, rects: &[(i32, i32, i32, i32)], r: i32) {
+    trace(&format!("SETRGN win={w}x{h} rects={rects:?} vis={}", unsafe {
+        IsWindowVisible(hwnd).as_bool()
+    }));
     unsafe {
         if rects.is_empty() {
             let r = r.max(0).min(w.min(h) / 2);
