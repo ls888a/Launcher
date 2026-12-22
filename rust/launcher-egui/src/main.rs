@@ -35,7 +35,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.24";
+const VERSION: &str = "v0.7.25";
 /// 拖动缩放的最小尺寸
 const RESIZE_MIN_W: i32 = PANEL_MIN_W;
 const RESIZE_MIN_H: i32 = 320;
@@ -1333,11 +1333,12 @@ impl Launcher {
     /// 最多不超过工作区宽度的 90%）
     fn dock_size(&self) -> (i32, i32) {
         let n = self.pinned_idx().len() as i32;
-        let w = if n == 0 {
-            DOCK_H + 16
-        } else {
-            10 + DOCK_SLOT + 10 + n * DOCK_SLOT + (n - 1) * 10 + 10
-        };
+        // 宽度必须和 dock_ui 里的排版算式一模一样：2*pad + slot*(1格田字 + m格图标) + gap*m
+        // m 最少按 1 算——一个图标都没有时右边那格要画「右键往这加」的淡圈，
+        // 以前这里返回 DOCK_H+16=70，比排版需要的宽度窄，那个淡圈就被窗口右边缘切掉一半，
+        // 看着就是胶囊屁股上挂了个半圆
+        let m = n.max(1);
+        let w = 10 + DOCK_SLOT + 10 * m + DOCK_SLOT * m + 10;
         let (wl, _, wr, _) = match self.hwnd {
             Some(h) => win::work_area_of(windows::Win32::Foundation::HWND(h as *mut _)),
             None => win::work_area(),
@@ -4164,6 +4165,11 @@ impl Launcher {
                         if std::env::var("LC_KEEPOPEN").is_ok() {
                             inside = true;
                         }
+                        // 【「移开鼠标有时不收起」的根源】只要还展开着又开着「移开自动收起」，
+                        // 就必须自己保持心跳。鼠标一旦滑出窗口，窗口再也收不到任何鼠标消息，
+                        // 靠消息驱动的话这一帧就是最后一帧，"鼠标已经走开"这个判断再也不会执行，
+                        // 表现就是胶囊条（或整个面板）一直挂着不缩回去
+                        ctx.request_repaint_after(std::time::Duration::from_millis(120));
                         let cool = self
                             .expanded_at
                             .map(|t| t.elapsed().as_millis() < 400)
@@ -4353,12 +4359,13 @@ impl Launcher {
 
         let pad = 10.0;
         let gap = 10.0;
-        // 图标个数不限：正常一格 54，图标多到宽度装不下时自动挤一挤
+        // 排版：1 格田字 + m 格图标（一个图标都没有时也留一格，用来放「右键加图标」的淡圈）
+        // 以前这里把田字按两格算（slot*2.0），算出来的行宽比胶囊宽，整行被挤到左边，
+        // 淡圈也就顶到了胶囊外面
         let nin = self.pinned_idx().len().max(1) as f32;
-        let slot = ((sw - pad * 2.0 - DOCK_SLOT as f32 - gap - (nin - 1.0) * gap) / nin)
-            .clamp(30.0, DOCK_SLOT as f32);
+        let slot = ((sw - pad * 2.0 - gap * nin) / (1.0 + nin)).clamp(30.0, DOCK_SLOT as f32);
         // 图标行在胶囊条里居中（胶囊条比图标行宽时不会全挤在左边）
-        let row_w = pad * 2.0 + slot * 2.0 + gap + (nin - 1.0) * (slot + gap);
+        let row_w = pad * 2.0 + slot * (1.0 + nin) + gap * nin;
         let rx = sx0 + ((sw - row_w) * 0.5).max(0.0);
         let cy = oy + ph / 2.0;
         let mut ptr = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.hover_pos()));
@@ -4913,12 +4920,14 @@ impl Launcher {
         }
 
         // 一个图标都没有时画个淡圈，提示可以右键往这里加
-        if pinned.is_empty() {            for k in pinned.len()..pinned.len() + 1 {
+        if pinned.is_empty() {
+            for k in 0..1 {
                 let x = rx + pad + slot + gap + k as f32 * (slot + gap);
                 let cell = Rect::from_min_size(egui::pos2(x, cy - slot / 2.0), egui::vec2(slot, slot));
+                // 半径压进这一格里，别顶出胶囊边（否则超出窗口的部分会被裁成半圆）
                 p.circle_stroke(
                     cell.center(),
-                    23.0,
+                    (slot / 2.0 - 3.0).min(23.0).max(8.0),
                     Stroke::new(1.0, if dark {
                         Color32::from_rgba_unmultiplied(255, 255, 255, 44)
                     } else {

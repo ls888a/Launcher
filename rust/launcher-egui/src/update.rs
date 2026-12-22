@@ -17,6 +17,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PROXY: &str = "https://gh-proxy.com/";
 /// 查过一次成功结果后多久内不再打扰接口
 const CACHE_TTL: u64 = 6 * 3600;
+/// 兜底来源（镜像 / github.com 跳转）可能拿到旧数据，只缓存几分钟
+const CACHE_TTL_SHORT: u64 = 10 * 60;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
@@ -72,8 +74,8 @@ pub fn check(force: bool) {
     // 6 小时内查过一次就不再打接口：匿名只有 60 次/小时，按 IP 算，
     // 家里宽带是共享 IP，反复重启程序很容易把额度耗尽（这时界面会显示「更新检查失败」）
     if !force {
-        if let Some((tag, ts)) = cache_read() {
-            let fresh = now_secs().saturating_sub(ts) < CACHE_TTL;
+        if let Some((tag, ts, ttl)) = cache_read() {
+            let fresh = now_secs().saturating_sub(ts) < ttl;
             let latest = normalize(&tag);
             if fresh && !latest.is_empty() && compare(&latest, &normalize(VERSION)) <= 0 {
                 set_phase(Phase::Latest(latest));
@@ -91,12 +93,13 @@ pub fn check(force: bool) {
 }
 
 fn run() -> Result<(), ()> {
-    // 1) 正路：api.github.com；2) 直连不通/被限流就换镜像；3) 都不行再问 github.com 的跳转
+    // 1) 正路：api.github.com；2) 直连不通/被限流就换镜像；3) 都不行再问 github.com 的跳转。
+    // 只有第 1 条是「刚出炉」的结果，后两条走的是别人的缓存/CDN，可能晚几个版本，缓存时间给短一点。
     let mut limited: Option<u64> = None;
-    for url in api_sources() {
-        match fetch_json(&url) {
+    for (i, url) in api_sources().iter().enumerate() {
+        match fetch_json(url) {
             Ok(json) => {
-                finish(&json, None);
+                finish(&json, None, i == 0);
                 return Ok(());
             }
             Err(FetchErr::Limited(secs)) => limited = Some(secs),
@@ -104,7 +107,7 @@ fn run() -> Result<(), ()> {
         }
     }
     if let Some(tag) = fetch_tag_by_redirect() {
-        finish("", Some(tag));
+        finish("", Some(tag), false);
         return Ok(());
     }
     match limited {
@@ -121,11 +124,14 @@ enum FetchErr {
 
 fn api_sources() -> Vec<String> {
     let base = format!("https://api.github.com/repos/{}/releases/latest", REPO);
-    vec![base.clone(), format!("{}{}", PROXY, base)]
+    // 镜像会缓存上游响应（自己刚发的版都能读到上一版），加个时间戳把缓存冲掉；
+    // api.github.com 会忽略不认识的查询参数，加上也不影响
+    let bust = format!("{}?cb={}", base, now_secs());
+    vec![base, format!("{}{}", PROXY, bust)]
 }
 
 /// 拿到 tag 之后的公共流程：比版本、挑附件、下载
-fn finish(json: &str, tag_opt: Option<String>) {
+fn finish(json: &str, tag_opt: Option<String>, trusted: bool) {
     let had_json = !json.trim().is_empty();
     let tag = match tag_opt.or_else(|| pick(json, "tag_name")) {
         Some(t) => t,
@@ -140,7 +146,7 @@ fn finish(json: &str, tag_opt: Option<String>) {
         return;
     }
     if compare(&latest, &normalize(VERSION)) <= 0 {
-        cache_write(&latest);
+        cache_write(&latest, if trusted { CACHE_TTL } else { CACHE_TTL_SHORT });
         set_phase(Phase::Latest(latest));
         return;
     }
@@ -265,26 +271,32 @@ fn cache_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("update-cache.txt"))
 }
 
-fn cache_read() -> Option<(String, u64)> {
+fn cache_read() -> Option<(String, u64, u64)> {
     let text = std::fs::read_to_string(cache_path()).ok()?;
     let mut tag = String::new();
     let mut ts = 0u64;
+    let mut ttl = CACHE_TTL;
     for line in text.lines() {
         if let Some(v) = line.strip_prefix("tag=") {
             tag = v.trim().to_string();
         } else if let Some(v) = line.strip_prefix("ts=") {
             ts = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("ttl=") {
+            ttl = v.trim().parse().unwrap_or(CACHE_TTL);
         }
     }
     if tag.is_empty() {
         None
     } else {
-        Some((tag, ts))
+        Some((tag, ts, ttl))
     }
 }
 
-fn cache_write(tag: &str) {
-    let text = format!("tag={}\nts={}\n", tag, now_secs());
+/// ttl 决定这份缓存能用多久：正路（api 直连）查到的结果给 6 小时；
+/// 镜像 / 跳转兜底拿到的可能本身就是旧的，只给几分钟，免得把「没更新」这个
+/// 错误结论缓存半天，导致新版本迟迟发现不了
+fn cache_write(tag: &str, ttl: u64) {
+    let text = format!("tag={}\nts={}\nttl={}\n", tag, now_secs(), ttl);
     let _ = std::fs::write(cache_path(), text);
 }
 
@@ -298,6 +310,8 @@ fn curl_text(url: &str) -> Option<(u32, String)> {
             "20",
             "-H",
             "Accept: application/vnd.github+json",
+            "-H",
+            "Cache-Control: no-cache",
             "-A",
             "Launcher-Updater",
             "-w",
@@ -365,12 +379,18 @@ fn rate_reset_secs() -> u64 {
 /// 兜底：直接访问 github.com/.../releases/latest，让它 302 到 /releases/tag/vX.Y.Z，
 /// 从最终地址里把 tag 抠出来（不消耗 API 配额）
 fn fetch_tag_by_redirect() -> Option<String> {
-    let url = format!("https://github.com/{}/releases/latest", REPO);
+    let url = format!(
+        "https://github.com/{}/releases/latest?cb={}",
+        REPO,
+        now_secs()
+    );
     let out = Command::new("curl.exe")
         .args([
             "-sSL",
             "--max-time",
             "15",
+            "-H",
+            "Cache-Control: no-cache",
             "-A",
             "Launcher-Updater",
             "-o",
