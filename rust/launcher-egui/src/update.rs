@@ -423,12 +423,19 @@ fn fetch_tag_by_redirect() -> Option<String> {
 fn guess_asset_url(latest: &str) -> Option<String> {
     let p = std::env::current_exe().ok()?;
     let stem = p.file_stem()?.to_string_lossy().to_string();
-    let i = stem.rfind("-v")?;
-    let tail = &stem[i + 2..];
-    if !tail.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
-        return None;
-    }
-    let head = &stem[..i];
+    // 名字里带版本（Launcher-v0.7.39.exe）就取版本前面那段当产品线；
+    // 不带版本的（Launcher.exe）就直接用整名当产品线。
+    let head = match stem.rfind("-v") {
+        Some(i) if stem[i + 2..]
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false) =>
+        {
+            &stem[..i]
+        }
+        _ => stem.as_str(),
+    };
     Some(format!(
         "https://github.com/{}/releases/download/v{}/{}-v{}.exe",
         REPO, latest, head, latest

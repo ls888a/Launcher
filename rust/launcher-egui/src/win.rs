@@ -776,6 +776,16 @@ pub fn set_click_through(hwnd: HWND, on: bool) {
 /// 它把**建窗那一刻**缓存的旧快照摆出来 —— 用户看到的就是一块白色、还带着原生
 /// 「启动器」标题栏的空窗，而且能挂 100 多毫秒才被新帧顶掉。
 /// 分层窗口不一样：alpha 一直是有效属性，窗口每帧都照常被合成，只是整体乘一个
+/// 把工作集还给系统（只在「彻底空闲」时用一次）。
+/// 常驻的托盘类小工具都这么干：任务管理器里看到的「内存」会立刻从几十 MB 掉到
+/// 个位数，下次真要画东西时系统再按需把这些页换回来，功能一点不受影响。
+pub fn trim_working_set() {
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
 /// 等 DWM 把当前这轮的合成真正做完（设完 alpha / 摆完窗口后调一次，
 /// 避免「状态已经改了、屏幕还是上一帧」的那一瞬）
 pub fn dwm_flush() {
@@ -1199,6 +1209,25 @@ extern "system" {
         bInitialOwner: i32,
         lpName: *const u16,
     ) -> isize;
+    fn OpenMutexW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> isize;
+}
+
+/// 守护进程在不在？（它启动时占着 `Local\LauncherGuard-Alive` 这个命名互斥体）
+/// 主进程每秒问一次：万一守护进程真没了（崩溃、被强杀），就再派一个。
+pub fn guard_alive() -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let mut w: Vec<u16> = "Local\\LauncherGuard-Alive".encode_utf16().collect();
+    w.push(0);
+    unsafe {
+        let h = OpenMutexW(SYNCHRONIZE, 0, w.as_ptr());
+        if h == 0 {
+            return false;
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(windows::Win32::Foundation::HANDLE(
+            h as *mut core::ffi::c_void,
+        ));
+        true
+    }
 }
 
 unsafe extern "system" fn find_cb(h: HWND, _l: LPARAM) -> BOOL {

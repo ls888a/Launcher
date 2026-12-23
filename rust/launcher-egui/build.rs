@@ -71,15 +71,15 @@ BEGIN
   BEGIN
     BLOCK "080404b0"
     BEGIN
-      VALUE "FileDescription", "启动器 Launcher（把手 / 胶囊条 / 菜单 三窗口）"
+      VALUE "FileDescription", "Launcher"
       VALUE "FileVersion", "{vs}"
       VALUE "ProductVersion", "{vs}"
-      VALUE "ProductName", "启动器 Launcher"
-      VALUE "InternalName", "launcher-egui"
-      VALUE "OriginalFilename", "launcher-egui.exe"
+      VALUE "ProductName", "Launcher"
+      VALUE "InternalName", "launcher"
+      VALUE "OriginalFilename", "Launcher.exe"
       VALUE "CompanyName", "LS Studio"
       VALUE "LegalCopyright", "LS Studio Copyright (C) 2027"
-      VALUE "Comments", "Rust + egui 版启动器；三个 UI 各自独立窗口"
+      VALUE "Comments", "Rust + egui 版启动器"
     END
   END
   BLOCK "VarFileInfo"
@@ -112,7 +112,7 @@ END
         .status();
     match st {
         Ok(s) if s.success() => {
-            println!("cargo:rustc-link-arg-bin=launcher-egui={}", res.display());
+            println!("cargo:rustc-link-arg-bin=Launcher={}", res.display());
         }
         _ => println!("cargo:warning=rc.exe 编译资源失败"),
     }

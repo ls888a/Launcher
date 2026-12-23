@@ -12,13 +12,22 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::{
+    SetEntriesInAclW, SetSecurityInfo, DENY_ACCESS, EXPLICIT_ACCESS_W, SE_KERNEL_OBJECT,
+    TRUSTEE_IS_SID, TRUSTEE_IS_USER,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenUser, ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, TOKEN_QUERY,
+    TOKEN_USER,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Threading::{
-    GetExitCodeProcess, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE,
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken, SetProcessWorkingSetSize,
+    WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, PROCESS_WRITE_DAC,
 };
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 
@@ -35,9 +44,18 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub fn spawn_guard(pid: u32) {
     let exe = std::env::current_exe().unwrap_or_default();
     let dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-    // 单文件交付：守护进程就是自己，用 --guard 参数以极简模式跑
-    let target = exe.clone();
-    let args = format!("--guard {}", pid);
+    // 旁边有小号的 launcher-guard.exe 就用它：250KB 的瘦身版，内存 2~3MB，
+    // 不必让一个 13MB 的主 exe 镜像再起一份（那份要占 8~10MB 工作集）。
+    // 没有它才退回「自己 + --guard」的单文件形态。
+    let slim = dir.join("Launcher-Guard.exe");
+    let slim_old = dir.join("launcher-guard.exe");
+    let (target, args) = if slim.is_file() {
+        (slim, format!("{} {}", pid, exe.display()))
+    } else if slim_old.is_file() {
+        (slim_old, format!("{} {}", pid, exe.display()))
+    } else {
+        (exe.clone(), format!("--guard {}", pid))
+    };
 
     // 清掉上次留下的临时快捷方式
     if let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) {
@@ -97,12 +115,112 @@ fn make_shortcut(lnk: &Path, target: &Path, args: &str, dir: &Path) -> bool {
     }
 }
 
+/// 同一时间只允许一个守护进程：用命名互斥体占坑
+mod win_mutex {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const core::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn GetLastError() -> u32;
+    }
+    /// 抢到坑返回 true；已经有人占了返回 false
+    pub fn claim(name: &str) -> bool {
+        let mut w: Vec<u16> = name.encode_utf16().collect();
+        w.push(0);
+        unsafe {
+            let h = CreateMutexW(core::ptr::null(), 1, w.as_ptr());
+            if h == 0 {
+                return true; // 建不出来就放行，别把守护进程卡死
+            }
+            GetLastError() != 183 // ERROR_ALREADY_EXISTS
+        }
+    }
+}
+
+/// 把自己锁死：给本进程加一条 DACL，**拒绝当前用户对本进程的 PROCESS_TERMINATE**。
+///
+/// 效果：任务管理器 / `Stop-Process` / `taskkill` 想结束 `Launcher-Guard` 时一律
+/// 「拒绝访问」，只有守护进程自己退（主程序点「退出」→ 退出码 77 → 守护进程 exit）
+/// 才真正结束。锁只针对「结束」，其余权限照旧，所以同一个用户仍然能改回 DACL
+/// （需要救急时用带 WRITE_DAC 的脚本把 DACL 清空即可）。
+fn protect_self() {
+    unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return;
+        }
+        let mut need = 0u32;
+        let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut need);
+        if need == 0 {
+            let _ = CloseHandle(tok);
+            return;
+        }
+        let mut buf = vec![0u8; need as usize];
+        if GetTokenInformation(
+            tok,
+            TokenUser,
+            Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+            need,
+            &mut need,
+        )
+        .is_err()
+        {
+            let _ = CloseHandle(tok);
+            return;
+        }
+        let _ = CloseHandle(tok);
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+
+        let mut ea = EXPLICIT_ACCESS_W::default();
+        ea.grfAccessPermissions = PROCESS_TERMINATE.0;
+        ea.grfAccessMode = DENY_ACCESS;
+        ea.grfInheritance = NO_INHERITANCE;
+        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+        // ptstrName 这里装的是 SID 指针（TRUSTEE_IS_SID 约定的用法）
+        ea.Trustee.ptstrName = windows::core::PWSTR(tu.User.Sid.0 as *mut u16);
+
+        let mut acl: *mut ACL = core::ptr::null_mut();
+        if SetEntriesInAclW(Some(&[ea]), None, &mut acl).0 != 0 || acl.is_null() {
+            return;
+        }
+        if let Ok(h) = OpenProcess(PROCESS_WRITE_DAC, false, std::process::id()) {
+            let _ = SetSecurityInfo(
+                h,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(acl as *const ACL),
+                None,
+            );
+            let _ = CloseHandle(h);
+        }
+        let _ = LocalFree(Some(HLOCAL(acl as *mut core::ffi::c_void)));
+    }
+}
+
 /// 守护进程主循环：盯着 pid，被杀就把它拉起来
 pub fn run_guard(mut pid: u32, app: PathBuf) -> ! {
+    // 同一时间只留一个守护进程：已经有一个在盯了，本进程直接退
+    if !win_mutex::claim("Local\\LauncherGuard-Alive") {
+        std::process::exit(0);
+    }
+    // 把自己锁死：拉起之后先给自己加一条「拒绝当前用户结束本进程」的 DACL
+    protect_self();
     let dir = app.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut quick = 0u32; // 连续短时间内被重启的次数，防止起不来时无限循环
     loop {
         let started = std::time::Instant::now();
+        // 守护进程本身只是「等主进程退出」，什么都不画。等之前先把自己的工作集
+        // 还给系统：任务管理器里这个进程就从二三十 MB 掉到 2~3 MB，
+        // 主进程 + 守护进程那一组的「内存」也就跟着小了。
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
         let code = unsafe {
             match OpenProcess(
                 PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,

@@ -3,6 +3,17 @@ name = "launcher-egui"
 version = "0.1.0"
 edition = "2021"
 
+# 主程序产物就叫 Launcher.exe：任务管理器里进程名是干净的 "Launcher"，
+# 不再是一长串 launcher-egui。
+[[bin]]
+name = "Launcher"
+path = "src/main.rs"
+
+# 瘦身守护进程（250KB），旁边有它就不再拿主 exe 起一份自己
+[[bin]]
+name = "Launcher-Guard"
+path = "src/bin/launcher-guard.rs"
+
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
 raw-window-handle = "0.6"
@@ -20,6 +31,8 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Security",
+    "Win32_Security_Authorization",
 ] }
 
 [profile.release]

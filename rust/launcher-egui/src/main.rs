@@ -40,6 +40,15 @@ const VERSION: &str = "v0.7.38";
 
 /// 上一次窗口自检的时间（毫秒）。空闲时 egui 会睡，用墙钟而不是帧号来算间隔
 static HEAL_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 进入空闲的时刻（0 = 不空闲）；用来判断「静了够久，可以回收工作集了」
+static IDLE_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 这一轮空闲里是否已经回收过（避免每秒都回收一次，回收太频繁反而让画面卡）
+static TRIMMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 上一次看到的鼠标位置（判断「鼠标在不在动」，用来决定能不能回收工作集）
+static LAST_CUR_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
+static LAST_CUR_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
+/// 上一次补派守护进程的时间（限流用）
+static GUARD_SPAWN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// 「三个窗口都没该显示的」连续命中次数：连着两次才动手，避开动画中的过渡帧
 static NOTHING_HITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// 拖动缩放的最小尺寸
@@ -211,8 +220,8 @@ fn sub_items(si: usize, cfg: &Config) -> Vec<(String, bool)> {
             ("跟随系统".into(), cfg.theme == "system"),
         ],
         6 => vec![
-            ("完整面板".into(), cfg.style == "panel"),
-            ("胶囊条".into(), cfg.style == "dock"),
+            ("Panel".into(), cfg.style == "panel"),
+            ("DockUi".into(), cfg.style == "dock"),
         ],
         7 => vec![
             ("自动（按窗口排）".into(), cfg.gcols <= 0),
@@ -1685,6 +1694,20 @@ impl eframe::App for Launcher {
             ctx.request_repaint_after(std::time::Duration::from_millis(10));
         }
 
+        // 调试用：LC_QUIT=<毫秒> 到点走一次「菜单里点退出」：置位退出意图并以
+        // EXIT_QUIT 退出，用来验证「守护进程会跟着散、且不会再把主程序拉起来」
+        if let Ok(v) = std::env::var("LC_QUIT") {
+            use std::sync::OnceLock;
+            static T0: OnceLock<std::time::Instant> = OnceLock::new();
+            let t0 = *T0.get_or_init(std::time::Instant::now);
+            if let Ok(ms) = v.trim().parse::<u128>() {
+                if t0.elapsed().as_millis() >= ms {
+                    mark_quit();
+                    std::process::exit(guard::EXIT_QUIT);
+                }
+            }
+        }
+
         // 调试用：LC_RSZ="毫秒,边,dx,dy" 到点按「拖那条边 dx/dy」走一遍缩放逻辑
         // （边 1=左 2=右 4=上 8=下，5/6/9/10 是角），不用挪真光标
         if let Ok(v) = std::env::var("LC_RSZ") {
@@ -3126,11 +3149,11 @@ impl eframe::App for Launcher {
             rows.push((17, "菜单显示".into(), grid_label(&self.cfg), false));
             rows.push((
                 16,
-                "显示样式".into(),
+                "样式".into(),
                 if self.cfg.style == "dock" {
-                    "胶囊条".into()
+                    "DockUi".into()
                 } else {
-                    "完整面板".into()
+                    "Panel".into()
                 },
                 false,
             ));
@@ -3138,15 +3161,15 @@ impl eframe::App for Launcher {
             rows.push((14, "主题".into(), theme_label.into(), false));
             rows.push((
                 15,
-                "玻璃通透度".into(),
+                "透明".into(),
                 format!("{:.0}%", (1.0 - self.cfg.glass) * 100.0),
                 false,
             ));
-            rows.push((2, "贴边自动收起".into(), String::new(), self.cfg.edge_hide));
-            rows.push((3, "保持置顶".into(), String::new(), self.cfg.topmost));
+            rows.push((2, "贴边收起".into(), String::new(), self.cfg.edge_hide));
+            rows.push((3, "置顶".into(), String::new(), self.cfg.topmost));
             rows.push((4, "开机启动".into(), String::new(), self.cfg.autostart));
-            rows.push((5, "任务栏通知区域显示".into(), String::new(), self.cfg.tray));
-            rows.push((6, "系统页排在第一页".into(), String::new(), self.cfg.sys_first));
+            rows.push((5, "显示托盘图标".into(), String::new(), self.cfg.tray));
+            rows.push((6, "页面切换".into(), String::new(), self.cfg.sys_first));
             rows.push((1, String::new(), String::new(), false));
             rows.push((7, "收起面板".into(), String::new(), false));
             rows.push((8, "退出".into(), String::new(), false));
@@ -4194,6 +4217,51 @@ impl Launcher {
             return;
         }
         HEAL_LAST_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+
+        // 0) 空闲就把工作集还给系统：只有「什么都没在动、鼠标也没在动」持续 15 秒
+        // 才做一次；一有动作就重新计时。任务管理器里的「内存」会从几十 MB 掉到
+        // 个位数，动起来再涨回去 —— 常驻工具该有的样子。
+        let (cx, cy) = win::cursor_pos();
+        let last_x = LAST_CUR_X.swap(cx, std::sync::atomic::Ordering::Relaxed);
+        let last_y = LAST_CUR_Y.swap(cy, std::sync::atomic::Ordering::Relaxed);
+        // 鼠标动过 → 算「有动作」。只看动没动，不看停在哪儿：
+        // 光标正好停在把手上、或者压在我们那块透明面板上不动，都不该一直被当成忙。
+        let mut busy = last_x != cx || last_y != cy;
+        busy = busy
+            || self.open_anim > 0.02
+            || self.panel_anim > 0.02
+            || self.rz.is_some()
+            || self.menu_open;
+        let _ = (&last_x, &last_y, cx, cy);
+
+        // 0.5) 守护进程万一真的没了（崩溃 / 被强杀 / 系统清理），补派一个。
+        // 3 秒内只试一次，避免 explorer 没响应时每秒都去拉。
+        if !win::guard_alive()
+            && now.saturating_sub(
+                GUARD_SPAWN_MS.load(std::sync::atomic::Ordering::Relaxed),
+            ) > 3000
+        {
+            GUARD_SPAWN_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+            guard::spawn_guard(std::process::id());
+            win::trace("GUARD respawn (missing)");
+        }
+        if busy {
+            IDLE_SINCE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+            TRIMMED.store(false, std::sync::atomic::Ordering::Relaxed);
+            ctx.request_repaint_after(std::time::Duration::from_millis(1000));
+        } else {
+            let since = IDLE_SINCE_MS.load(std::sync::atomic::Ordering::Relaxed);
+            if since == 0 {
+                IDLE_SINCE_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+            } else if now.saturating_sub(since) >= 15_000
+                && !TRIMMED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                win::trim_working_set();
+                win::trace("IDLE trim working set");
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(1000));
+        }
+
         // 1) 句柄死了：清掉，交给 ensure_aux 下一帧重新认领并重新装样式
         for slot in 1..3usize {
             let cur = if slot == 1 { self.dock_hwnd } else { self.strip_hwnd };
@@ -5259,7 +5327,7 @@ fn main() -> eframe::Result<()> {
     let cfg = Config::load();
     let (wl, wt, wr, wb) = win::work_area();
     let mut vb = ViewportBuilder::default()
-        .with_title("启动器")
+        .with_title("Launcher")
         .with_inner_size([cfg.w as f32, cfg.h as f32])
         .with_min_inner_size([PANEL_MIN_W as f32, 320.0])
         .with_decorations(false)
@@ -5282,6 +5350,9 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: vb,
         renderer: eframe::Renderer::Glow,
+        // 关掉多重采样：这块 UI 全是圆角矩形和文字，2x/4x MSAA 对观感几乎没差别，
+        // 但每份缓冲都要多占几 MB 显存 + 内存。关掉之后常驻内存明显小一截。
+        multisampling: 0,
         ..Default::default()
     };
     // 窗口是 winit 在 run_native 里创建的，等第一帧到 ui() 再处理的话，中间有一百多毫秒
@@ -5304,7 +5375,7 @@ fn main() -> eframe::Result<()> {
         }
     });
     let r = eframe::run_native(
-        "启动器",
+        "Launcher",
         options,
         Box::new(|cc| Ok(Box::new(Launcher::new(cc)))),
     );
