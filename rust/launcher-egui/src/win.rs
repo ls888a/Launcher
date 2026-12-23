@@ -328,6 +328,19 @@ static SHOW_GATE: AtomicIsize = AtomicIsize::new(0);
 
 static SEEDED: AtomicIsize = AtomicIsize::new(0);
 
+/// 建窗线程把区域缩成 1×1 时置 1；ui() 侧取走这个标记后把真形状再设一遍。
+/// 这是个竞态：建窗线程和第一帧谁后跑不一定，之前只有「区域变了才重设」，
+/// 建窗线程后跑就会把窗口永远停在 1×1（窗口「在」但屏幕上什么都没有、也点不到）。
+static SEED_PENDING: AtomicIsize = AtomicIsize::new(0);
+
+pub fn take_seed_pending() -> bool {
+    SEED_PENDING.swap(0, Ordering::SeqCst) != 0
+}
+
+pub fn seed_pending() -> bool {
+    SEED_PENDING.load(Ordering::SeqCst) != 0
+}
+
 /// 建窗时立刻把窗口区域缩成 1×1 的一小点（只做一次）。
 /// 这样 winit 自己 ShowWindow 的那一刻窗口在屏幕上也只占 1 个像素，
 /// 什么白底、什么原生标题栏都露不出来；等 ui() 画过几帧以后再放大到真形状，
@@ -338,6 +351,7 @@ pub fn seed_tiny_region(hwnd: HWND) {
     }
     if let Some((_, _, w, h)) = get_rect(hwnd) {
         set_window_region(hwnd, w, h, &[(0, 0, 1, 1)], 0);
+        SEED_PENDING.store(1, Ordering::SeqCst);
         trace(&format!("SEED 1x1 win={w}x{h}"));
     }
 }
@@ -935,6 +949,18 @@ pub fn cursor_pos() -> (i32, i32) {
     // 本机在某些情况下 SetCursorPos 会失败（光标被锁住），自动截图验收
     // 就靠这个把「鼠标在胶囊里」的状态造出来
     if let Ok(v) = std::env::var("LC_FAKECUR") {
+        // "@文件" 形式：每帧从文件读坐标，测试时就能「后台移动鼠标」而不用动真实光标
+        if let Some(p) = v.strip_prefix('@') {
+            if let Ok(t) = std::fs::read_to_string(p) {
+                let n: Vec<i32> = t
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter_map(|s| s.trim().parse().ok())
+                    .collect();
+                if n.len() >= 2 {
+                    return (n[0], n[1]);
+                }
+            }
+        }
         let p: Vec<i32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
         if p.len() == 2 {
             return (p[0], p[1]);
@@ -1060,8 +1086,7 @@ unsafe extern "system" fn find_cb(h: HWND, _l: LPARAM) -> BOOL {
 }
 
 /// 已经有一个实例在跑吗？是的话把那个窗口叫到前台，返回 false 让本进程退出。
-pub fn already_running(name: &str) -> bool {
-    unsafe {
+pub fn already_running(name: &str) -> bool {    unsafe {
         let mut wname: Vec<u16> = name.encode_utf16().collect();
         wname.push(0);
         let h = CreateMutexW(std::ptr::null(), 1, wname.as_ptr());
@@ -1074,6 +1099,55 @@ pub fn already_running(name: &str) -> bool {
         }
         let _ = EnumWindows(Some(find_cb), LPARAM(0));
         true
+    }
+}
+
+// ---------- 自检：窗口是不是真的在屏幕上 ----------
+// 显示器休眠/唤醒、DWM 重置、窗口被 winit 重建之后，分层 alpha 和窗口区域都可能
+// 被系统丢掉，而我们的状态机自认为「已经显示好了」就再也不动它 —— 屏幕上就是
+// 什么都没有（把手不见了 / 面板不见了）。这里只查真实状态，不猜。
+
+/// 点击穿透 / 透明这些样式都是加在 HWND 上的，句柄死了就什么都没意义
+pub fn alive(hwnd: HWND) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() }
+}
+
+/// 该窗口当前的分层 alpha：None = 没启用 LWA_ALPHA（逐像素透明，正常可见）
+pub fn alpha_of(hwnd: HWND) -> Option<u8> {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & 0x0008_0000 /* WS_EX_LAYERED */ == 0 {
+            return None;
+        }
+        let mut key = windows::Win32::Foundation::COLORREF(0);
+        let mut a: u8 = 0;
+        let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        let ok = windows::Win32::UI::WindowsAndMessaging::GetLayeredWindowAttributes(
+            hwnd,
+            Some(&mut key),
+            Some(&mut a),
+            Some(&mut flags),
+        )
+        .is_ok();
+        if ok {
+            Some(a)
+        } else {
+            Some(255)
+        }
+    }
+}
+
+/// 窗口区域是不是空的（NULLREGION = 屏幕上绝对什么都看不到、鼠标也点不到）
+pub fn region_empty(hwnd: HWND) -> bool {
+    unsafe {
+        let rgn = CreateRectRgn(0, 0, 0, 0);
+        if rgn.is_invalid() {
+            return false;
+        }
+        let t = windows::Win32::Graphics::Gdi::GetWindowRgn(hwnd, rgn);
+        let _ = DeleteObject(rgn.into());
+        // 1 = NULLREGION, 2 = SIMPLEREGION, 3 = COMPLEXREGION, 0 = ERROR
+        t == windows::Win32::Graphics::Gdi::GDI_REGION_TYPE(1)
     }
 }
 
