@@ -36,7 +36,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.32";
+const VERSION: &str = "v0.7.33";
 /// 拖动缩放的最小尺寸
 const RESIZE_MIN_W: i32 = PANEL_MIN_W;
 const RESIZE_MIN_H: i32 = 320;
@@ -447,6 +447,9 @@ struct Launcher {
     /// 上一次收起贴的是哪条边（1左 2右 3上 4下）。展开过程中把手要原地淡出，
     /// 所以不能再拿 collapsed（那时已经归 0）去算把手位置
     strip_dir: i8,
+    /// 菜单淡入淡出：1.0 = 全不透明，0.0 = 看不见。只影响画出来的形状透明度，
+    /// 窗口本身的 alpha 不变（保持逐像素透明，四角不会被填成方块）
+    panel_anim: f32,
 }
 
 struct IconJob {
@@ -705,6 +708,7 @@ impl Launcher {
             panel_drag: None,
             open_anim: 1.0,
             strip_dir: 4,
+            panel_anim: 0.0,
             grid_edit: false,
             grid_input: String::new(),
             focus_grid: false,
@@ -2025,8 +2029,9 @@ impl eframe::App for Launcher {
         let pl = panel.left();
 
         // 菜单没开（收起成把手 / 只是那条胶囊）时，主窗口整块是藏着的：
-        // 这一帧只画两个子窗口，然后收尾
-        if !self.panel_shown() {
+        // 这一帧只画两个子窗口，然后收尾。刚关掉那一两百毫秒里面板还要继续画，
+        // 否则淡出的就是一张冻住的旧画面
+        if !self.panel_shown() && self.panel_anim <= 0.02 {
             self.draw_aux(ctx, dark, c);
             self.housekeeping(ctx);
             return;
@@ -2034,6 +2039,16 @@ impl eframe::App for Launcher {
 
 
         // ---------- 玻璃 ----------
+        // 菜单淡入淡出：整块面板（玻璃、图标、文字、控件）按 panel_anim 变透明。
+        // 这里用的是 egui 自己的形状透明度，不是 LWA_ALPHA —— 后者会忽略逐像素
+        // alpha，四角会变成一块深色方块（v0.7.29 之前那个「白边」的同源问题）
+        let pa = self.panel_anim.clamp(0.0, 1.0);
+        ui.set_opacity(pa * pa * (3.0 - 2.0 * pa));
+        if let Ok(v) = std::env::var("LC_OPACITY") {
+            if let Ok(a) = v.trim().parse::<f32>() {
+                ui.set_opacity(a);
+            }
+        }
         let p = ui.painter().clone();
         let base: Color32 = if dark {
             Color32::from_rgb(18, 22, 30)
@@ -3907,16 +3922,30 @@ impl Launcher {
         let target = if self.collapsed != 0 { 0.0 } else { 1.0 };
         if (self.open_anim - target).abs() <= 0.001 {
             self.open_anim = target;
-            return;
+        } else {
+            let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05) as f32;
+            // 26 ≈ 90ms 走完 90%，看起来就是一次干脆的「唰」
+            let k = 1.0 - (-dt * 26.0).exp();
+            self.open_anim += (target - self.open_anim) * k;
+            if (self.open_anim - target).abs() < 0.02 {
+                self.open_anim = target;
+            }
+            ctx.request_repaint();
         }
-        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05) as f32;
-        // 26 ≈ 90ms 走完 90%，看起来就是一次干脆的「唰」
-        let k = 1.0 - (-dt * 26.0).exp();
-        self.open_anim += (target - self.open_anim) * k;
-        if (self.open_anim - target).abs() < 0.02 {
-            self.open_anim = target;
+        // 菜单自己的淡入淡出（打开/收回胶囊条、✕ 关闭、鼠标离开都走这条）
+        let pt = if self.panel_shown() { 1.0 } else { 0.0 };
+        if (self.panel_anim - pt).abs() <= 0.001 {
+            self.panel_anim = pt;
+        } else {
+            let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05) as f32;
+            // 比胶囊慢半拍：11 ≈ 200ms，菜单是块大板子，太快反而看着像闪一下
+            let k = 1.0 - (-dt * 15.0).exp();
+            self.panel_anim += (pt - self.panel_anim) * k;
+            if (self.panel_anim - pt).abs() < 0.015 {
+                self.panel_anim = pt;
+            }
+            ctx.request_repaint();
         }
-        ctx.request_repaint();
     }
 
     /// 每帧把三个窗口摆到位、按状态决定显示/隐藏（只在变化时才调 win32）
@@ -3933,7 +3962,8 @@ impl Launcher {
         } else {
             None
         };
-        let show_panel = self.panel_shown();
+        // 淡出期间窗口还得虚着显示，不然菜单是「啪」一下就没了，看不到过渡
+        let show_panel = self.panel_shown() || self.panel_anim > 0.02;
         let show_dock = self.is_dock() && self.open_anim > 0.02;
         let show_strip = s.is_some();
 
@@ -3985,6 +4015,10 @@ impl Launcher {
                         win::set_topmost(hwnd, self.want_topmost());
                         win::show_no_activate(hwnd);
                     }
+                }
+                // 淡入还不到一半、或者正在淡出：这一下不该被菜单吃掉
+                if self.shown_state[0] == 1 {
+                    win::set_click_through(hwnd, !self.panel_shown() || self.panel_anim < 0.5);
                 }
             }
         }
