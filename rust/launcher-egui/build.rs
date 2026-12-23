@@ -78,7 +78,7 @@ BEGIN
       VALUE "InternalName", "launcher-egui"
       VALUE "OriginalFilename", "launcher-egui.exe"
       VALUE "CompanyName", "LS Studio"
-      VALUE "LegalCopyright", "LS Studio Copyright (C) 2026"
+      VALUE "LegalCopyright", "LS Studio Copyright (C) 2027"
       VALUE "Comments", "Rust + egui 版启动器；三个 UI 各自独立窗口"
     END
   END

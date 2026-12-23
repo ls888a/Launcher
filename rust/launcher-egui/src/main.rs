@@ -36,7 +36,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.34";
+const VERSION: &str = "v0.7.35";
 /// 拖动缩放的最小尺寸
 const RESIZE_MIN_W: i32 = PANEL_MIN_W;
 const RESIZE_MIN_H: i32 = 320;
