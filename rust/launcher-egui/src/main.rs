@@ -36,7 +36,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.31";
+const VERSION: &str = "v0.7.32";
 /// 拖动缩放的最小尺寸
 const RESIZE_MIN_W: i32 = PANEL_MIN_W;
 const RESIZE_MIN_H: i32 = 320;
@@ -1050,6 +1050,10 @@ impl Launcher {
         // 不再有谁搬谁、谁缩成把手、窗口区域忽大忽小这些事
         self.collapsed = if dir == 0 { 3 } else { dir };
         self.strip_dir = self.collapsed;
+        // 整个收进把手时，菜单一定也是收着的；不在这里关掉的话，下次从把手展开
+        // 会把上次那个面板一起弹回来
+        self.dock_panel = false;
+        self.want_panel = None;
         self.expanded_at = None;
         if let Some(c) = &self.egui_ctx {
             c.request_repaint();
@@ -3715,42 +3719,44 @@ impl Launcher {
                 .expanded_at
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or(u128::MAX);
-            if self.dock_panel {
-                if in_panel || in_caps {
-                    self.panel_seen_inside = true;
-                }
-                let cool = el < 900 || (!self.panel_seen_inside && el < 4000);
-                if !in_panel
-                    && !in_caps
-                    && !cool
-                    && self.drag_off.is_none()
-                    && self.panel_drag.is_none()
-                    && std::env::var("LC_PANEL").is_err()
-                    && !keep
-                {
-                    // 鼠标离开面板/胶囊：缩回胶囊条（只改状态，窗口不搬）
-                    self.want_panel = Some(false);
+            if in_panel || in_caps {
+                self.panel_seen_inside = true;
+            }
+            // 冷启动保护：刚弹出来那一刻、或者从托盘打开还没把鼠标移进来，都不算「走开」
+            let cool = if self.dock_panel {
+                el < 900 || (!self.panel_seen_inside && el < 4000)
+            } else {
+                el < 200
+            };
+            let busy = self.drag_off.is_some()
+                || self.panel_drag.is_some()
+                || self.pin_drag.is_some()
+                || keep
+                || std::env::var("LC_PANEL").is_ok();
+            if !in_panel && !in_caps && !cool && !busy {
+                let since = *self.outside_since.get_or_insert(std::time::Instant::now());
+                // 以前是 800ms 连续在外面才收，手感像「等你半秒」；300ms 就够躲开
+                // 「从胶囊旁边擦过」的误触，又不至于迟钝
+                if since.elapsed().as_millis() >= 300 {
+                    self.outside_since = None;
+                    if self.cfg.edge_hide {
+                        // 菜单开着的时候也要和胶囊一起收：toggle_collapse 一次就把
+                        // 「面板开」「胶囊展开」两个状态同时置位（collapse_to 里顺手
+                        // 把 dock_panel 关掉），不会再出现「先收菜单、300ms 后再收胶囊」
+                        // 那种两段式
+                        self.toggle_collapse();
+                    } else if self.dock_panel {
+                        // 没开贴边收起：只把面板收成胶囊条
+                        self.want_panel = Some(false);
+                    }
                     ctx.request_repaint();
                 }
-                // 面板开着就保持 120ms 心跳：鼠标滑出窗口之后窗口收不到任何消息
-                ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            } else if self.cfg.edge_hide && !keep {
-                let cool = el < 200;
-                if !in_caps && !cool && self.drag_off.is_none() && self.pin_drag.is_none() {
-                    let since = *self.outside_since.get_or_insert(std::time::Instant::now());
-                    // 以前是 800ms 连续在外面才收，手感像「等你半秒」；300ms 就够躲开
-                    // 「从胶囊旁边擦过」的误触，又不至于迟钝
-                    if since.elapsed().as_millis() >= 300 {
-                        self.outside_since = None;
-                        self.toggle_collapse();
-                    }
-                } else {
-                    self.outside_since = None;
-                }
-                // 60ms 一帧：鼠标离开的动作本来就只有一两百毫秒，轮询太慢会让收起
-                // 看起来「慢半拍」（120→150ms 的旧值就是这么来的）
-                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            } else {
+                self.outside_since = None;
             }
+            // 60ms 一帧：鼠标离开的动作本来就只有一两百毫秒，轮询太慢会让收起
+            // 看起来「慢半拍」（120→150ms 的旧值就是这么来的）
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
 
         // 更新进度/提示这种低频状态保持轮询；静态时靠鼠标消息驱动，空闲 CPU 归零
