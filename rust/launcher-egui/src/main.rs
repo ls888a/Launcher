@@ -1460,7 +1460,9 @@ impl Launcher {
         }
     }
 
-    fn sync_style(&mut self) {        self.win_rect = [(0, 0, 0, 0); 3];
+    fn sync_style(&mut self) {
+        win::trace("SITE sync_style");
+        self.win_rect = [(0, 0, 0, 0); 3];
         self.shown_state = [-1; 3];
         let (x, y, w, hh) = self.panel_target();
         self.size = [w as f32, hh as f32];
@@ -2051,21 +2053,12 @@ impl eframe::App for Launcher {
             });
         }
 
-        // 胶囊条样式：窗口尺寸恒定是「面板 + 胶囊」的叠放尺寸，
-        // 万一哪次被系统/DPI 改动过就重新摆一次（开关面板不再碰窗口，这里平时不动）
-        if self.is_dock() && self.collapsed == 0 {
-            let (sw, sh) = self.stack_size();
-            let mismatched = self.size[0] as i32 != sw
-                || (self.size[1] as i32) != self.cfg.h
-                || self
-                    .hwnd
-                    .and_then(|h| win::get_rect(windows::Win32::Foundation::HWND(h as *mut _)))
-                    .map(|(_, _, w, hh)| w != sw || hh != sh)
-                    .unwrap_or(false);
-            if mismatched {
-                self.sync_style();
-            }
-        }
+        // 【v0.7.38 修抖动的关键】这里原来是一段「胶囊条样式下每帧校验窗口尺寸是不是
+        // 面板+胶囊的叠放尺寸，不对就 sync_style()」的老代码 —— 那是「一个窗口里画三层」
+        // 时代的自检。三窗口拆开之后主窗口只剩菜单（尺寸恒等于面板 cfg.w × cfg.h），
+        // 这个判断每帧都成立，于是每帧都 sync_style()：win_rect 归零、shown_state 归 -1，
+        // 三个窗口每帧被重摆一遍 Size/Region/Alpha —— 表现就是「点一下刷新，面板和胶囊
+        // 都跟着抖」。尺寸对齐已经由 layout_three 在每次变化时处理，这里不再插手。
 
         // 调试用：LC_AUTOEXPAND=<毫秒> 启动这么多毫秒后，如果处于收起态就自动展开一次，
         // 用来复现「收起把手 → 展开胶囊条」这个切换过程（不用挪真光标）
@@ -2325,7 +2318,32 @@ impl eframe::App for Launcher {
                 Stroke::new(1.3, c.text),
             );
         }
-        if rf.clicked() && !blocked {
+        // 调试用：LC_REFRESH=<ms> 到点自动按一次刷新（走和真点击一样的代码路径，不动光标），
+        // 用来复现「点刷新后窗口抖一下」这种一次性的问题
+        let rf_hook = {
+            use std::sync::OnceLock;
+            static T0: OnceLock<std::time::Instant> = OnceLock::new();
+            static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            match std::env::var("LC_REFRESH") {
+                Ok(v) => {
+                    let t0 = *T0.get_or_init(std::time::Instant::now);
+                    let ms = v.trim().parse::<u128>().unwrap_or(1500);
+                    if !DONE.load(std::sync::atomic::Ordering::Relaxed)
+                        && t0.elapsed().as_millis() >= ms
+                    {
+                        DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+                        true
+                    } else {
+                        if !DONE.load(std::sync::atomic::Ordering::Relaxed) {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                        }
+                        false
+                    }
+                }
+                Err(_) => false,
+            }
+        };
+        if (rf.clicked() || rf_hook) && !blocked {
             self.mine = scan_mine();
             if self.sys_loaded {
                 // 「系统」页照样走后台线程扫，别卡界面
@@ -3913,6 +3931,7 @@ impl Launcher {
     fn ensure_aux(&mut self) {
         if self.dock_hwnd.is_none() {
             if let Some(h) = win::find_by_title(T_DOCK) {
+                win::trace(&format!("ENSURE dock refind h={}", h.0 as isize));
                 self.dock_hwnd = Some(h.0 as isize);
                 self.dock_ready = false;
                 self.win_rect[1] = (0, 0, 0, 0);
@@ -3920,6 +3939,7 @@ impl Launcher {
         }
         if self.strip_hwnd.is_none() {
             if let Some(h) = win::find_by_title(T_STRIP) {
+                win::trace(&format!("ENSURE strip refind h={}", h.0 as isize));
                 self.strip_hwnd = Some(h.0 as isize);
                 self.strip_ready = false;
                 self.win_rect[2] = (0, 0, 0, 0);
@@ -3996,6 +4016,26 @@ impl Launcher {
     /// 每帧把三个窗口摆到位、按状态决定显示/隐藏（只在变化时才调 win32）
     fn layout_three(&mut self, ctx: &egui::Context) {
         self.tick_anim(ctx);
+        // 调试用：LC_VTRACE=1 每帧把三窗口几何打一行到 LC_TRACE 的文件里，
+        // 用来抓「谁每帧在改坐标」这种抖动
+        if std::env::var("LC_VTRACE").is_ok() {
+            let (dw, dh) = self.dock_size();
+            win::trace(&format!(
+                "STATE cfg=({},{}) dock=({},{}) coll={} oa={:.3} pa={:.3} wr1={:?} wr0={:?} rz={} pt={:?} dt={:?}",
+                self.cfg.x,
+                self.cfg.y,
+                dw,
+                dh,
+                self.collapsed,
+                self.open_anim,
+                self.panel_anim,
+                self.win_rect[1],
+                self.win_rect[0],
+                self.rz.is_some(),
+                self.panel_target(),
+                self.dock_target()
+            ));
+        }
         let p = self.panel_target();
         let d = if self.is_dock() {
             Some(self.dock_target())
@@ -4089,7 +4129,7 @@ impl Launcher {
                     if self.win_rect[1] != dt {
                         self.win_rect[1] = dt;
                         win::set_rect(hwnd, dt.0, dt.1, dt.2, dt.3);
-                        win::set_window_region(hwnd, dt.2, dt.3, &[], 0);
+                        win::trace("SITE dock_rect_moved"); win::set_window_region(hwnd, dt.2, dt.3, &[], 0);
                     }
                     let st: i8 = if show_dock && self.frame_no > 6 { 1 } else { 0 };
                     if self.shown_state[1] != st {
@@ -4124,7 +4164,7 @@ impl Launcher {
                     if self.win_rect[2] != st {
                         self.win_rect[2] = st;
                         win::set_rect(hwnd, st.0, st.1, st.2, st.3);
-                        win::set_window_region(hwnd, st.2, st.3, &[], 0);
+                        win::trace("SITE strip_rect_moved"); win::set_window_region(hwnd, st.2, st.3, &[], 0);
                     }
                     let stt: i8 = if show_strip && self.frame_no > 6 { 1 } else { 0 };
                     if self.shown_state[2] != stt {
@@ -4174,9 +4214,11 @@ impl Launcher {
                 continue;
             }
             if slot == 1 {
+                win::trace(&format!("HEAL dock dead h={}", h));
                 self.dock_hwnd = None;
                 self.dock_ready = false;
             } else {
+                win::trace(&format!("HEAL strip dead h={}", h));
                 self.strip_hwnd = None;
                 self.strip_ready = false;
             }
@@ -4214,7 +4256,7 @@ impl Launcher {
                 };
                 if rect_off || win::region_empty(hwnd) {
                     win::set_rect(hwnd, tx, ty, tw, th);
-                    win::set_window_region(hwnd, tw, th, &[], rad);
+                    win::trace("SITE heal"); win::set_window_region(hwnd, tw, th, &[], rad);
                     self.win_rect[slot] = (tx, ty, tw, th);
                     dirty = true;
                 }
