@@ -36,7 +36,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.30";
+const VERSION: &str = "v0.7.31";
 /// 拖动缩放的最小尺寸
 const RESIZE_MIN_W: i32 = PANEL_MIN_W;
 const RESIZE_MIN_H: i32 = 320;
@@ -441,6 +441,12 @@ struct Launcher {
     win_rect: [(i32, i32, i32, i32); 3],
     /// 菜单标题栏拖动：(按下时的屏幕坐标, 当时胶囊本体左上角)
     panel_drag: Option<((i32, i32), (i32, i32))>,
+    /// 展开/收起过渡：1.0 = 胶囊完全展开，0.0 = 只剩把手。
+    /// 收起/展开不再一帧切死，而是按这个值做 150ms 的滑出+淡出（见 tick_anim）
+    open_anim: f32,
+    /// 上一次收起贴的是哪条边（1左 2右 3上 4下）。展开过程中把手要原地淡出，
+    /// 所以不能再拿 collapsed（那时已经归 0）去算把手位置
+    strip_dir: i8,
 }
 
 struct IconJob {
@@ -697,6 +703,8 @@ impl Launcher {
             shown_state: [-1; 3],
             win_rect: [(0, 0, 0, 0); 3],
             panel_drag: None,
+            open_anim: 1.0,
+            strip_dir: 4,
             grid_edit: false,
             grid_input: String::new(),
             focus_grid: false,
@@ -1041,6 +1049,7 @@ impl Launcher {
     fn collapse_to(&mut self, dir: i8) {        // 收起：只改「状态」。三个窗口下一帧各自按 collapsed 摆位/显隐，
         // 不再有谁搬谁、谁缩成把手、窗口区域忽大忽小这些事
         self.collapsed = if dir == 0 { 3 } else { dir };
+        self.strip_dir = self.collapsed;
         self.expanded_at = None;
         if let Some(c) = &self.egui_ctx {
             c.request_repaint();
@@ -3726,17 +3735,21 @@ impl Launcher {
                 // 面板开着就保持 120ms 心跳：鼠标滑出窗口之后窗口收不到任何消息
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
             } else if self.cfg.edge_hide && !keep {
-                let cool = el < 400;
+                let cool = el < 200;
                 if !in_caps && !cool && self.drag_off.is_none() && self.pin_drag.is_none() {
                     let since = *self.outside_since.get_or_insert(std::time::Instant::now());
-                    if since.elapsed().as_millis() >= 800 {
+                    // 以前是 800ms 连续在外面才收，手感像「等你半秒」；300ms 就够躲开
+                    // 「从胶囊旁边擦过」的误触，又不至于迟钝
+                    if since.elapsed().as_millis() >= 300 {
                         self.outside_since = None;
                         self.toggle_collapse();
                     }
                 } else {
                     self.outside_since = None;
                 }
-                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                // 60ms 一帧：鼠标离开的动作本来就只有一两百毫秒，轮询太慢会让收起
+                // 看起来「慢半拍」（120→150ms 的旧值就是这么来的）
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
             }
         }
 
@@ -3822,7 +3835,7 @@ impl Launcher {
         let (dw, _) = self.dock_size();
         let cx = (self.cfg.x + dw / 2).clamp(wl, wr);
         let cy = self.cfg.y + DOCK_H / 2;
-        match self.collapsed {
+        match self.strip_dir {
             1 => (wl, (cy - 64).clamp(wt, (wb - 128).max(wt)), STRIP, 128),
             2 => (wr - STRIP, (cy - 64).clamp(wt, (wb - 128).max(wt)), STRIP, 128),
             3 => ((cx - 64).clamp(wl, (wr - 128).max(wl)), wt, 128, STRIP),
@@ -3882,21 +3895,40 @@ impl Launcher {
         }
     }
 
+    /// 展开/收起过渡的推进：指数逼近目标值（开头快、收尾慢），
+    /// 比线性匀速「滑一下停住」自然，也不会像一帧切死那样生硬。
+    fn tick_anim(&mut self, ctx: &egui::Context) {
+        let target = if self.collapsed != 0 { 0.0 } else { 1.0 };
+        if (self.open_anim - target).abs() <= 0.001 {
+            self.open_anim = target;
+            return;
+        }
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05) as f32;
+        // 26 ≈ 90ms 走完 90%，看起来就是一次干脆的「唰」
+        let k = 1.0 - (-dt * 26.0).exp();
+        self.open_anim += (target - self.open_anim) * k;
+        if (self.open_anim - target).abs() < 0.02 {
+            self.open_anim = target;
+        }
+        ctx.request_repaint();
+    }
+
     /// 每帧把三个窗口摆到位、按状态决定显示/隐藏（只在变化时才调 win32）
     fn layout_three(&mut self, ctx: &egui::Context) {
+        self.tick_anim(ctx);
         let p = self.panel_target();
         let d = if self.is_dock() {
             Some(self.dock_target())
         } else {
             None
         };
-        let s = if self.is_dock() && self.collapsed != 0 {
+        let s = if self.is_dock() && self.open_anim < 0.98 {
             Some(self.strip_target())
         } else {
             None
         };
         let show_panel = self.panel_shown();
-        let show_dock = self.is_dock() && self.collapsed == 0;
+        let show_dock = self.is_dock() && self.open_anim > 0.02;
         let show_strip = s.is_some();
 
         // ---------- 菜单（主窗口） ----------
@@ -3970,6 +4002,10 @@ impl Launcher {
                             win::set_topmost(hwnd, true);
                         }
                     }
+                    // 过渡到一半（半透明、正在滑走）时不接鼠标，免得点到一个正在消失的胶囊
+                    if self.shown_state[1] == 1 {
+                        win::set_click_through(hwnd, self.open_anim < 0.5);
+                    }
                 }
             }
         } else if let Some(h) = self.dock_hwnd {
@@ -4000,6 +4036,10 @@ impl Launcher {
                         if stt == 1 {
                             win::set_topmost(hwnd, true);
                         }
+                    }
+                    // 展开时把手是「原地淡出、马上要没了」，这时候别让它抢鼠标
+                    if self.shown_state[2] == 1 {
+                        win::set_click_through(hwnd, self.open_anim > 0.35);
                     }
                 }
             }
@@ -4045,7 +4085,7 @@ impl Launcher {
                     CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(0, 0, 0, 1),
                 );
-                if this.collapsed == 0 {
+                if this.open_anim > 0.02 {
                     let cc = ui.ctx().clone();
                     this.dock_ui(ui, &cc, dark, c, 0.0);
                 }
@@ -4079,7 +4119,7 @@ impl Launcher {
                     CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(0, 0, 0, 1),
                 );
-                if this.collapsed != 0 {
+                if this.open_anim < 0.98 {
                     this.strip_ui(ui);
                 }
             },
@@ -4088,6 +4128,9 @@ impl Launcher {
 
     /// 把手里那条黑条：悬停给一点反馈，鼠标压上来就展开
     fn strip_ui(&mut self, ui: &mut egui::Ui) {
+        // 展开时把手原地淡出（不挪位，挪位会跟胶囊的滑动打架）
+        let fade = (1.0 - self.open_anim.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        ui.set_opacity(fade * fade * (3.0 - 2.0 * fade));
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         let r = Rect::from_min_size(egui::pos2(0.0, 0.0), ui.max_rect().size());
@@ -4119,6 +4162,10 @@ impl Launcher {
     /// 胶囊条样式：左侧田字按钮（展开全部应用）+ 右侧最多 5 个固定图标
     /// y0 = 这条胶囊在窗口里的纵向起点（叠在面板下面时由调用方给面板高度）
     fn dock_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, dark: bool, c: Pal, y0: f32) {
+        // 展开/收起过渡：整层胶囊一起淡入淡出（smoothstep，收尾更软），
+        // 同时朝屏幕边缘滑一点点，看着像「嗖地缩回边里」，而不是啪一下没了
+        let anim = self.open_anim.clamp(0.0, 1.0);
+        ui.set_opacity(anim * anim * (3.0 - 2.0 * anim));
         let p = ui.painter().clone();
         // 每帧先清空，只有真的画出抬起的图标/名字时才重新填
         self.hover_reg = None;
@@ -4130,7 +4177,14 @@ impl Launcher {
             let (_, wt, _, wb) = self.work_area();
             (self.cfg.y + DOCK_H / 2) >= (wt + wb) / 2
         };
-        let oy = if glued_bottom { DOCK_POP as f32 } else { 0.0 };
+        // 收起时朝屏幕边缘滑出 40px（胶囊本体 54px，滑到一半就被窗口下/上边裁掉，
+        // 剩下的靠淡出收尾），展开时反向滑回来
+        let slide = (1.0 - anim) * 40.0;
+        let oy = if glued_bottom {
+            DOCK_POP as f32 + slide
+        } else {
+            -slide
+        };
         let ph = DOCK_H as f32;
         // dock 样式：胶囊条保持自己的宽度（不跟着面板拉长），在窗口里居中摆
         let sw = w;
