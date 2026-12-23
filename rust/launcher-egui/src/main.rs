@@ -26,6 +26,7 @@ use egui::{
     ViewportCommand,
 };
 
+const REG_FULL: i32 = 0;
 const PANEL_MIN_W: i32 = 520;
 const RADIUS: u8 = 12;
 const TITLE_H: f32 = 38.0;
@@ -35,7 +36,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.25";
+const VERSION: &str = "v0.7.30";
 /// 拖动缩放的最小尺寸
 const RESIZE_MIN_W: i32 = PANEL_MIN_W;
 const RESIZE_MIN_H: i32 = 320;
@@ -103,6 +104,10 @@ const DOCK_POP: i32 = 44;
 /// 面板叠在胶囊条上时，两块之间留的缝：不留缝的话面板自己的底边和两个圆角
 /// 会正好穿过胶囊条两侧，看起来就像「外面套了个方框把胶囊也框进去了」
 const DOCK_GAP: i32 = 6;
+/// 两个子窗口的标题：winit 建窗口时按它设，主线程再按标题把 HWND 找回来套样式。
+/// 三个 UI 各自一个窗口：菜单 = 主窗口，胶囊 = LC-Capsule，把手 = LC-Handle
+const T_DOCK: &str = "LC-Capsule";
+const T_STRIP: &str = "LC-Handle";
 const APPS_DIR: &str = r"F:\工具\Launcher\Apps";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -422,6 +427,20 @@ struct Launcher {
     panel_seen_inside: bool,
     app_ico: Option<TextureHandle>,
     rz: Option<Rz>,
+    /// —— 三个窗口（菜单 = 主窗口 / 胶囊 / 把手），各自独立 ——
+    /// 胶囊窗口的 HWND
+    dock_hwnd: Option<isize>,
+    /// 把手窗口的 HWND
+    strip_hwnd: Option<isize>,
+    /// 两个子窗口是否已经装好样式
+    dock_ready: bool,
+    strip_ready: bool,
+    /// 三个窗口上一次的显隐状态（1=显示 0=隐藏 -1=还没设过），变了才动 win32
+    shown_state: [i8; 3],
+    /// 三个窗口上一次摆过的矩形，变了才 SetWindowPos
+    win_rect: [(i32, i32, i32, i32); 3],
+    /// 菜单标题栏拖动：(按下时的屏幕坐标, 当时胶囊本体左上角)
+    panel_drag: Option<((i32, i32), (i32, i32))>,
 }
 
 struct IconJob {
@@ -443,8 +462,14 @@ fn icon_cache_dir() -> Option<std::path::PathBuf> {
 
 fn icon_cache_file(path: &std::path::Path, size: i32) -> Option<std::path::PathBuf> {
     let dir = icon_cache_dir()?;
+    // 版本前缀：取图标的算法一改就要换一个新前缀，否则老缓存里那些「通用白页」图标会被一直用着
+    const ICON_CACHE_VER: &str = "v4-rawpath";
     // FNV-1a：路径 + 尺寸 → 文件名
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in ICON_CACHE_VER.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
     for b in path.to_string_lossy().as_bytes() {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
@@ -665,6 +690,13 @@ impl Launcher {
             drag_off: None,
             drag_from: None,
         sub_row: None,
+            dock_hwnd: None,
+            strip_hwnd: None,
+            dock_ready: false,
+            strip_ready: false,
+            shown_state: [-1; 3],
+            win_rect: [(0, 0, 0, 0); 3],
+            panel_drag: None,
             grid_edit: false,
             grid_input: String::new(),
             focus_grid: false,
@@ -741,7 +773,7 @@ impl Launcher {
         let base = self.icon_px() + 40.0;
         if self.cfg.gcols > 0 {
             let g = self.cfg.gcols.clamp(1, 16) as f32;
-            let avail = (self.size[0] - PAD * 2.0).max(60.0);
+            let avail = (self.panel_w() - PAD * 2.0).max(60.0);
             base.min(((avail - (g - 1.0) * GAP) / g).max(56.0))
         } else {
             base
@@ -758,7 +790,11 @@ impl Launcher {
             let avail = (content_bottom(self.size[1]) - (content_top() + 6.0)).max(70.0);
             base.min((avail / r).max(58.0))
         } else {
-            base
+            // 让内容区正好放满整数行：否则底边会露出「半行」——图标露着、
+            // 名字正好被底边裁掉，看起来就像「最后一行的名字不见了」
+            let avail = (content_bottom(self.size[1]) - (content_top() + 6.0)).max(70.0);
+            let n = (avail / base).floor().max(1.0);
+            (avail / n).max(58.0)
         }
     }
 
@@ -774,7 +810,7 @@ impl Launcher {
             return (self.cfg.gcols as usize).clamp(1, 16);
         }
         let cw = self.cell_w();
-        (((self.size[0] - PAD * 2.0 + GAP) / (cw + GAP)).floor() as usize).max(1)
+        (((self.panel_w() - PAD * 2.0 + GAP) / (cw + GAP)).floor() as usize).max(1)
     }
 
     fn layout(&self) -> Layout {
@@ -788,7 +824,8 @@ impl Launcher {
         let cw = self.cell_w();
         let cols = self.cols();
         let grid_w = cols as f32 * cw + (cols - 1) as f32 * GAP;
-        let x0 = (self.size[0] - grid_w) / 2.0;
+        // 面板可能比窗口窄（胶囊把窗口撑宽了），网格按面板宽度居中，再整体右移到面板左边缘
+        let x0 = self.panel_x0() + (self.panel_w() - grid_w) / 2.0;
         let items = self.visible();
         let l = self.list();
         let row_h = self.row_h(cw);
@@ -798,8 +835,8 @@ impl Launcher {
             View::List => {
                 for &i in &items {
                     let r = Rect::from_min_size(
-                        egui::pos2(PAD, y),
-                        egui::vec2((self.size[0] - PAD * 2.0).max(10.0), 44.0),
+                        egui::pos2(self.panel_x0() + PAD, y),
+                        egui::vec2((self.panel_w() - PAD * 2.0).max(10.0), 44.0),
                     );
                     out.tiles.push((
                         Rect::from_min_size(r.min + egui::vec2(6.0, 7.0), egui::vec2(30.0, 30.0)),
@@ -828,8 +865,8 @@ impl Launcher {
                 }
                 for g in groups {
                     let hdr = Rect::from_min_size(
-                        egui::pos2(PAD, y + 8.0),
-                        egui::vec2((self.size[0] - PAD * 2.0).max(10.0), 20.0),
+                        egui::pos2(self.panel_x0() + PAD, y + 8.0),
+                        egui::vec2((self.panel_w() - PAD * 2.0).max(10.0), 20.0),
                     );
                     out.headers.push((hdr, g.clone()));
                     y += 34.0;
@@ -934,11 +971,14 @@ impl Launcher {
                         &rgba,
                     );
                     let tex = ctx.load_texture(format!("i:{}:{}", key, size), img, TextureOptions::LINEAR);
-                    // 两页可能有同名条目（同一个应用既在「我的」又在「系统」），都要贴上
-                    for e in self.mine.iter_mut().filter(|e| e.name == key) {
+                    // 【图标变成「通用白页」的元凶】以前按**应用名**认条目：
+                    // 「我的」页里 F:\...\geek.exe 解出的是真图标，但「系统」页里还有个
+                    // 同名的 geek.lnk（shell 只给它一张通用白页），后到的那个把两页同名的
+                    // 条目全刷成了白页。现在按**路径**认，谁的就是谁的。
+                    for e in self.mine.iter_mut().filter(|e| e.path.to_string_lossy() == key) {
                         e.tex = Some(tex.clone());
                     }
-                    for e in self.sys.iter_mut().filter(|e| e.name == key) {
+                    for e in self.sys.iter_mut().filter(|e| e.path.to_string_lossy() == key) {
                         e.tex = Some(tex.clone());
                     }
                     applied += 1;
@@ -964,7 +1004,7 @@ impl Launcher {
                 e.tried = true;
                 sent += 1;
                 let _ = tx.send(IconJob {
-                    key: e.name.clone(),
+                    key: e.path.to_string_lossy().to_string(),
                     path: e.path.clone(),
                     size,
                 });
@@ -998,119 +1038,34 @@ impl Launcher {
     }
 
     /// 收起：dir 3=顶部 1=左 2=右 4=底部，只留一条能悬停的边
-    fn collapse_to(&mut self, dir: i8) {
-        let Some(h) = self.hwnd else { return };
-        let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-        let (wl, wt, wr, wb) = win::work_area_of(hwnd);
-        let Some((x, y, w, hh)) = win::get_rect(hwnd) else { return };
-        if self.collapsed == 0 {
-            self.expand_pos = Some((
-                x.clamp(wl, (wr - w).max(wl)),
-                y.clamp(wt, (wb - hh).max(wt)),
-            ));
-        }
-        let (ex, ey) = self.expand_pos.unwrap_or((x, y));
-        // 收起后不再把整条窗口推到屏幕外（那样整条屏幕边都会触发展开，
-        // 还会压住任务栏）。改成把窗口缩成一个「只有把手大小」的小窗，
-        // 贴着那条边、并保持展开时的中心点不变。
-        let hbw = 128;
-        let hbh = 128;
-        let (cx, cy) = (ex + w / 2, ey + hh / 2);
-        let place_small = |nx: i32, ny: i32, nw: i32, nh: i32| {
-            win::set_rect_fresh(hwnd, nx, ny, nw, nh);
-        };
-        match dir {
-            1 => {
-                let ny = (cy - hbh / 2).clamp(wt, (wb - hbh).max(wt));
-                place_small(wl, ny, STRIP, hbh);
-            }
-            2 => {
-                let ny = (cy - hbh / 2).clamp(wt, (wb - hbh).max(wt));
-                place_small(wr - STRIP, ny, STRIP, hbh);
-            }
-            4 => {
-                let nx = (cx - hbw / 2).clamp(wl, (wr - hbw).max(wl));
-                place_small(nx, wb - STRIP, hbw, STRIP);
-            }
-            _ => {
-                let nx = (cx - hbw / 2).clamp(wl, (wr - hbw).max(wl));
-                place_small(nx, wt - hbh + STRIP, hbw, hbh);
-            }
-        }
-        self.size = if dir == 4 || dir == 3 {
-            [hbw as f32, STRIP as f32]
-        } else {
-            [STRIP as f32, hbh as f32]
-        };
-        self.reg_cache = (0, 0, 0, 0, 0, 0, 0);
-        // 收起后的那条把手始终压在最上层，普通窗口盖不住它
-        win::set_topmost(hwnd, true);
+    fn collapse_to(&mut self, dir: i8) {        // 收起：只改「状态」。三个窗口下一帧各自按 collapsed 摆位/显隐，
+        // 不再有谁搬谁、谁缩成把手、窗口区域忽大忽小这些事
         self.collapsed = if dir == 0 { 3 } else { dir };
-        // 窗口被搬到屏幕外只剩一条边，必须马上重绘一次，
-        // 否则新露出来的那条边是旧的画面（看起来就像「收不回去、没有把手」）
+        self.expanded_at = None;
         if let Some(c) = &self.egui_ctx {
             c.request_repaint();
         }
     }
-
-    fn expand(&mut self) {
-        let dir = self.collapsed;
-        let Some(h) = self.hwnd else { return };
-        let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-        let (wl, wt, wr, wb) = win::work_area_of(hwnd);
-        // 收起时窗口被缩成把手大小了，展开必须用目标尺寸算，不能拿当前窗口尺寸
-        // 胶囊条的窗口恒定是「面板 + 胶囊」的叠放尺寸
-        let (w, hh) = if self.is_dock() {
-            self.stack_size()
-        } else {
-            (self.cfg.w, self.cfg.h)
-        };
-        let (ex, ey) = self.expand_pos.unwrap_or((wl + 16, wt));
-        // 展开后紧贴原来那条边，鼠标不用离开就能接着操作
-        let (x, y) = match dir {
-            1 => (wl, ey.clamp(wt, (wb - hh).max(wt))),
-            2 => ((wr - w).max(wl), ey.clamp(wt, (wb - hh).max(wt))),
-            4 => (ex.clamp(wl, (wr - w).max(wl)), (wb - hh).max(wt)),
-            _ => (ex.clamp(wl, (wr - w).max(wl)), wt),
-        };
-        win::set_rect_fresh(hwnd, x, y, w, hh);
-        self.size = [
-            w as f32,
-            if self.is_dock() {
-                self.cfg.h as f32
-            } else {
-                hh as f32
-            },
-        ];
-        self.rect_snapshot = (x, y, w, hh);
-        if self.is_dock() {
-            let (dw, _) = self.dock_size();
-            self.dock_pos = Some((x + (w - dw) / 2, y + hh - DOCK_H, dw, DOCK_H));
+    fn expand(&mut self) {        // 展开：同样只改状态，胶囊窗口由 layout_three 摆回胶囊本体该在的位置
+        if self.collapsed == 0 {
+            return;
         }
-        self.reg_cache = (0, 0, 0, 0, 0, 0, 0);
-        self.expanded_at = Some(std::time::Instant::now());
-        // 展开成面板/胶囊条后按置顶策略：胶囊条（含它弹出的面板）永远压在最上层，
-        // 整块面板样式才听「窗口置顶」这个开关
-        win::set_topmost(hwnd, self.want_topmost());
         self.collapsed = 0;
+        self.expanded_at = Some(std::time::Instant::now());
         if let Some(c) = &self.egui_ctx {
             c.request_repaint();
         }
     }
-
-    fn toggle_collapse(&mut self) {
-        if self.collapsed != 0 {
+    fn toggle_collapse(&mut self) {        if self.collapsed != 0 {
             self.expand();
             return;
         }
-        let Some(h) = self.hwnd else { return };
-        let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-        let (wl, wt, wr, wb) = win::work_area_of(hwnd);
-        let Some((x, y, w, hh)) = win::get_rect(hwnd) else { return };
-        let d_top = y - wt;
-        let d_left = x - wl;
-        let d_right = wr - (x + w);
-        let d_bottom = wb - (y + hh);
+        let (wl, wt, wr, wb) = self.work_area();
+        let (bx, by, bw, bh) = self.dock_body();
+        let d_top = by - wt;
+        let d_left = bx - wl;
+        let d_right = wr - (bx + bw);
+        let d_bottom = wb - (by + bh);
         let m = d_top.min(d_left).min(d_right).min(d_bottom);
         let dir = if m == d_top {
             3
@@ -1123,62 +1078,25 @@ impl Launcher {
         };
         self.collapse_to(dir);
     }
-
-    /// 手动改了「启动位置」之后：窗口已经挪过去了，这里负责
-    /// 收起态时把手立刻换到对应的那条边（选了屏幕底部，底部横把手当场出来），
-    /// 展开态时刷新快照，让新坐标马上存进配置
+    /// 手动改了「启动位置」之后    /// 手动改了「启动位置」之后：收起态立刻展开到新位置，展开态刷新快照让新坐标存进配置
     fn after_move_now(&mut self) {
-        let Some(h) = self.hwnd else { return };
-        let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-        let (wl, wt, wr, wb) = win::work_area_of(hwnd);
-        let Some((x, y, w, hh)) = win::get_rect(hwnd) else { return };
         if self.collapsed != 0 {
-            let d_top = y - wt;
-            let d_left = x - wl;
-            let d_right = wr - (x + w);
-            let d_bottom = wb - (y + hh);
-            let m = d_top.min(d_left).min(d_right).min(d_bottom);
-            let dir = if m == d_top {
-                3
-            } else if m == d_left {
-                1
-            } else if m == d_right {
-                2
-            } else {
-                4
-            };
-            // 先当成展开态，让 collapse_to 用新位置重算展开坐标
             self.collapsed = 0;
-            self.expand_pos = None;
-            self.collapse_to(dir);
-            self.rect_snapshot = win::get_rect(hwnd).unwrap_or((x, y, w, hh));
-            self.expanded_at = None;
-            if self.is_dock() {
-                if let Some((px, py)) = self.expand_pos {
-                    // 收起态窗口只剩一条把手，胶囊本体的位置按「展开后那份叠放尺寸」推
-                    let (sw, sh) = self.stack_size();
-                    let (dw, _) = self.dock_size();
-                    self.dock_pos = Some((px + (sw - dw) / 2, py + sh - DOCK_H, dw, DOCK_H));
-                }
-            }
+            self.expanded_at = Some(std::time::Instant::now());
+        }
+        let (x, y, w, hh) = self.panel_target();
+        self.rect_snapshot = if self.is_dock() {
+            let (bx, by, bw, bh) = self.dock_body();
+            (bx, by, bw, bh)
         } else {
-            self.rect_snapshot = (x, y, w, hh);
-            self.size = [
-                w as f32,
-                if self.is_dock() {
-                    self.cfg.h as f32
-                } else {
-                    hh as f32
-                },
-            ];
-            self.dirty_at = Some(std::time::Instant::now());
-            if self.is_dock() {
-                let (dw, _) = self.dock_size();
-                self.dock_pos = Some((x + (w - dw) / 2, y + hh - DOCK_H, dw, DOCK_H));
-            }
+            (x, y, w, hh)
+        };
+        self.dirty_at = Some(std::time::Instant::now());
+        self.win_rect = [(0, 0, 0, 0); 3];
+        if let Some(c) = &self.egui_ctx {
+            c.request_repaint();
         }
     }
-
     /// 「菜单显示」选了列×行之后，窗口跟着换成刚好装得下这么多格子的尺寸：
     /// 列数决定宽度、行数决定高度，格子保持当前「图标大小」那么大。
     /// 换尺寸之后用户还能手动拖边改，格子会自己缩，不会溢出。
@@ -1333,18 +1251,55 @@ impl Launcher {
     /// 最多不超过工作区宽度的 90%）
     fn dock_size(&self) -> (i32, i32) {
         let n = self.pinned_idx().len() as i32;
-        // 宽度必须和 dock_ui 里的排版算式一模一样：2*pad + slot*(1格田字 + m格图标) + gap*m
-        // m 最少按 1 算——一个图标都没有时右边那格要画「右键往这加」的淡圈，
-        // 以前这里返回 DOCK_H+16=70，比排版需要的宽度窄，那个淡圈就被窗口右边缘切掉一半，
-        // 看着就是胶囊屁股上挂了个半圆
-        let m = n.max(1);
+        // 宽度必须和 dock_ui 里的排版算式一模一样：2*pad + slot*(1格田字 + n格图标) + gap*n
+        // n=0 时就是「只有田字按钮」的短胶囊；以前写死 70，比排版窄，多余的像素被裁
+        let m = n.max(0);
         let w = 10 + DOCK_SLOT + 10 * m + DOCK_SLOT * m + 10;
         let (wl, _, wr, _) = match self.hwnd {
             Some(h) => win::work_area_of(windows::Win32::Foundation::HWND(h as *mut _)),
             None => win::work_area(),
         };
         let max_w = ((wr - wl) as f32 * 0.9) as i32;
-        (w.min(max_w.max(DOCK_SLOT * 3)), DOCK_H + DOCK_POP)
+        // 胶囊大小和面板大小彻底分开：
+        // 胶囊按自己的格子数长（图标永远是 DOCK_SLOT=46 那么大），
+        // 窗口宽度取「面板宽 / 胶囊宽」的较大值，面板在里面居中摆，
+        // 所以胶囊再长也不会把菜单拉宽、也不会把图标挤小。
+        let fin = w.min(max_w.max(DOCK_SLOT * 3));
+        if std::env::var("LC_DOCKDBG").is_ok() {
+            let _ = std::fs::write(
+                r"C:\Users\MS\AppData\Local\Temp\lc\dock.txt",
+                format!(
+                    "n={} natural={} final={} win={} cfgw={} panel_w={} panel_x0={} pins_cfg={} pinned={:?}\n",
+                    n,
+                    w,
+                    fin,
+                    self.size[0],
+                    self.cfg.w,
+                    self.panel_w(),
+                    self.panel_x0(),
+                    self.cfg.pins.len(),
+                    self.pinned_idx()
+                        .iter()
+                        .map(|(sys, i)| {
+                            let e = if *sys { &self.sys[*i] } else { &self.mine[*i] };
+                            format!("{}{}", if *sys { "S:" } else { "M:" }, e.name)
+                        })
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        (fin, DOCK_H + DOCK_POP)
+    }
+
+    /// 面板自己的宽度（配置里的 cfg.w）。窗口可能被胶囊撑得更宽，
+    /// 但面板内容永远按这个宽度排版、在窗口里居中
+    fn panel_w(&self) -> f32 {
+        (self.cfg.w as f32).min(self.size[0]).max(200.0)
+    }
+
+    /// 面板左边缘在窗口里的 x（窗口比面板宽时居中）
+    fn panel_x0(&self) -> f32 {
+        ((self.size[0] - self.panel_w()) * 0.5).max(0.0)
     }
 
     /// 从胶囊条点开的面板是「叠在胶囊条上面」的：一个窗口里，
@@ -1444,122 +1399,24 @@ impl Launcher {
         self.sync_style();
     }
 
-    /// 样式切换后把窗口尺寸换成对应的那种
-    ///
-    /// 胶囊条（dock）样式的窗口尺寸是**恒定**的：永远是「面板 + 6px 缝 + 胶囊本体」
-    /// 那个叠放尺寸，开关「田」字面板只改这一帧画什么，一个像素都不搬窗口。
-    /// 以前是「关的时候缩成胶囊大小、开的时候胀成面板大小」，每次都要
-    /// SetWindowPos + 隐藏/显示，Windows 顺手重算非客户区、DWM 还会留一帧旧画面，
-    /// 用户看到的就是「点一下整个应用抖一下、外面冒出边框」。
+    /// 样式切换后把窗口尺寸换成对应的那种    /// 三个窗口摆位/尺寸的唯一来源是 cfg + collapsed。
+    /// 所以「样式变了、格子数变了、面板最大化了」都不需要在这里搬窗口，
+    /// 只把缓存作废，下一帧 layout_three 会按新状态重新摆一遍
     fn sync_style(&mut self) {
-        let Some(h) = self.hwnd else { return };
-        let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-        if self.is_dock() && self.collapsed == 0 {
-            let (sw, sh) = self.stack_size();
-            let (dw, _) = self.dock_size();
-            let (wl, wt, wr, wb) = win::work_area_of(hwnd);
-            // 定位基准是「胶囊本体」：它的中心线和底边原地不动，面板往上长
-            let (ccx, cbb) = match self.dock_pos {
-                Some((dx, dy, dw0, dh0)) => (dx + dw0 / 2, dy + dh0),
-                None => (self.cfg.x + dw / 2, wb),
-            };
-            let x = (ccx - sw / 2).clamp(wl, (wr - sw).max(wl));
-            let y = (cbb - sh).clamp(wt, (wb - sh).max(wt));
-            // 预热阶段（还在摆第一帧）绝对不能 hide/show：一隐藏再显示，DWM 会把
-            // 已经合成好的内容丢掉，重新摆一帧白底占位——那一下就是用户看到的白块
-            if self.warm_stage < 2 {
-                win::set_rect(hwnd, x, y, sw, sh);
-            } else {
-                win::set_rect_fresh(hwnd, x, y, sw, sh);
-            }
-            // self.size 只记面板那一块，面板的绘制代码照旧按 (0,0)-(size) 排布
-            self.size = [sw as f32, self.cfg.h as f32];
-            self.rect_snapshot = (x, y, sw, sh);
-            self.dock_pos = Some((x + (sw - dw) / 2, y + sh - DOCK_H, dw, DOCK_H));
-            self.reg_cache = (0, 0, 0, 0, 0, 0, 0);
-            return;
+        self.win_rect = [(0, 0, 0, 0); 3];
+        self.shown_state = [-1; 3];
+        let (x, y, w, hh) = self.panel_target();
+        self.size = [w as f32, hh as f32];
+        self.rect_snapshot = if self.is_dock() {
+            let (bx, by, bw, bh) = self.dock_body();
+            (bx, by, bw, bh)
+        } else {
+            (x, y, w, hh)
+        };
+        if let Some(c) = &self.egui_ctx {
+            c.request_repaint();
         }
-        let cur = win::get_rect(hwnd);
-        let (cur_x, cur_y) = cur.map(|(x, y, _, _)| (x, y)).unwrap_or((self.cfg.x, self.cfg.y));
-        let cur_w = cur.map(|(_, _, w, _)| w).unwrap_or(self.size[0] as i32);
-        let to_dock = self.is_dock() && !self.dock_panel;
-        let stacked = self.is_dock() && self.dock_panel;
-        // 从面板收回胶囊条时，用面板打开前胶囊条的位置，别拿面板当前坐标去推，
-        // 否则收回后胶囊条会跑到屏幕中间（面板是按自己的宽高夹过的位置）
-        let base = if to_dock {
-            self.dock_pos
-                .map(|(x, y, _, _)| (x, y))
-                .or_else(|| Some((cur_x, cur_y)))
-                .unwrap()
-        } else {
-            (cur_x, cur_y)
-        };
-        // 中心点要用「胶囊条自己的宽度」算。从面板收回胶囊条时当前窗口是面板宽度，
-        // 拿它当中心会把整条往右推一段，每开关一次「田」字面板就右移一次。
-        let base_w = if to_dock {
-            self.dock_pos.map(|(_, _, w, _)| w).unwrap_or(cur_w)
-        } else {
-            cur_w
-        };
-        let (w, hh) = if to_dock {
-            self.dock_size()
-        } else if stacked {
-            self.stack_size()
-        } else {
-            (self.cfg.w, self.cfg.h)
-        };
-        // 叠放时窗口比面板高一条胶囊，self.size 只记面板那一块，
-        // 面板的绘制代码就还能按 (0,0)-(size) 正常排布
-        let panel_h = if stacked { self.cfg.h } else { hh };
-        let (wl, wt, wr, wb) = win::work_area_of(hwnd);
-        // 胶囊条变宽/变窄时保持中心不动，图标往左右两边长，
-        // 不会因为加了一个图标就整条往右挪
-        let cx = if to_dock { base.0 + base_w / 2 } else { base.0 + w / 2 };
-        // 叠放时定位的基准是「胶囊条本体」：单独显示那个窗口底下还含着一条
-        // DOCK_POP 弹层，直接拿窗口底边当基准会把胶囊顶上去 44px
-        let anchored = self
-            .dock_pos
-            .or_else(|| win::get_rect(hwnd))
-            .unwrap_or((wl, wb - DOCK_H, self.dock_size().0, DOCK_H));
-        let (adx, ady, adw, adh) = anchored;
-        let body_bottom = if glued_low(ady, adh, wt, wb) {
-            ady + adh
-        } else {
-            ady + DOCK_H
-        };
-        let (x, y) = if to_dock {
-            (
-                (cx - w / 2).clamp(wl, (wr - w).max(wl)),
-                base.1.clamp(wt, (wb - hh).max(wt)),
-            )
-        } else if stacked {
-            // 叠放：胶囊本体底边原地不动，面板往上长，跟胶囊同一个中心
-            let mid = adx + adw / 2;
-            (
-                (mid - w / 2).clamp(wl, (wr - w).max(wl)),
-                (body_bottom - hh).clamp(wt, (wb - hh).max(wt)),
-            )
-        } else {
-            (
-                base.0.clamp(wl, (wr - w).max(wl)),
-                base.1.clamp(wt, (wb - hh).max(wt)),
-            )
-        };
-        win::set_rect_fresh(hwnd, x, y, w, hh);
-        self.size = [w as f32, panel_h as f32];
-        self.rect_snapshot = (x, y, w, hh);
-        if to_dock {
-            self.dock_pos = Some((x, y, w, hh));
-            self.expand_pos = Some((x, y));
-        }
-        // 叠放时窗口是「面板+胶囊」，这套坐标不能写进面板的配置里
-        if !stacked {
-            self.cfg.x = x;
-            self.cfg.y = y;
-        }
-        self.reg_cache = (0, 0, 0, 0, 0, 0, 0);
     }
-
     fn highlight(&self, i: usize) -> Vec<(String, bool)> {
         let l = self.list();
         let n = l[i].name.clone();
@@ -1630,8 +1487,7 @@ impl eframe::App for Launcher {
         if self.hwnd.is_none() {
             if let Some(h) = win::hwnd_of(frame) {
                 self.hwnd = Some(h.0 as isize);
-                // 先摘掉标题栏/厚边框样式位，再摘任务栏按钮：
-                // 否则后面每次重算非客户区，Windows 都会照着 WS_CAPTION 把原生标题栏画出来
+                // 先摘掉标题栏/厚边框样式位，再摘任务栏按钮
                 win::force_popup_style(h);
                 win::set_tool_window(h);
                 win::no_dwm_frame(h);
@@ -1640,64 +1496,32 @@ impl eframe::App for Launcher {
                 let ico = app_icon_path();
                 win::set_app_icon(h, &ico);
                 tray::set_icon(ico);
-                let (wl, wt, wr, wb) = win::work_area_of(h);
-                // 胶囊条样式启动时按「面板 + 胶囊」的叠放尺寸摆（窗口尺寸恒定），
-                // 面板只是不画出来而已
-                let (w, hh) = if self.cfg.style == "dock" {
-                    self.stack_size()
-                } else {
-                    (self.size[0] as i32, self.size[1] as i32)
-                };
-                self.size = [
-                    w as f32,
-                    if self.cfg.style == "dock" {
-                        self.cfg.h as f32
-                    } else {
-                        hh as f32
-                    },
-                ];
-                let _ = (wl, wt, wr, wb);
-                win::place(h, &self.cfg.startpos, w, hh, self.cfg.x, self.cfg.y, self.cfg.style == "dock");
-                let (x, y, cw, ch) = win::get_rect(h).unwrap_or((0, 0, w, hh));
-                if cw != w || ch != hh {
-                    // place 只移动不缩放，胶囊条样式要顺手把窗口改成叠放大小
-                    win::set_rect(h, x, y, w, hh);
-                }
+                // 主窗口从这一版开始只负责「菜单」这一层：尺寸恒等于面板尺寸，
+                // 位置贴在胶囊上方（每帧由 layout_three 校正）
+                let (x, y, w, hh) = self.panel_target();
+                win::set_rect(h, x, y, w, hh);
+                self.size = [w as f32, hh as f32];
                 self.rect_snapshot = (x, y, w, hh);
-                if self.cfg.style == "dock" {
-                    let (dw, _) = self.dock_size();
-                    self.dock_pos = Some((x + (w - dw) / 2, y + hh - DOCK_H, dw, DOCK_H));
-                }
+                self.win_rect[0] = (x, y, w, hh);
+                win::set_window_region(h, w, hh, &[], RADIUS as i32);
+                self.reg_cache = (w, hh, REG_FULL, -1, -1, -1, -1);
+                // 预热：窗口先藏在「隐藏 + 鼠标穿透」里，等 surface 画过几帧再显示，
+                // 免得露出建窗时的白底（warm_stage 到 2 之后 layout_three 才切显隐）
+                win::set_click_through(h, true);
+                win::set_alpha(h, 0);
+                self.warm_t0 = Some(std::time::Instant::now());
                 if self.cfg.autostart {
                     win::set_autostart(true);
                 }
                 tray::set_visible(self.cfg.tray);
                 tray::set_main(h.0 as usize);
                 tray::start();
-                // 启动就收起：贴着当前位置最近的那条边收起，只留一条把手（默认位置在顶部
-                // 就贴顶收起，把手显示在屏幕最上面）
+                // 启动就收起：贴着胶囊最近的那条边收起，只留一条把手
                 if self.cfg.edge_hide {
-                    let (wl, wt, wr, wb) = win::work_area_of(h);
-                    let (px, py, pw, ph) = win::get_rect(h).unwrap_or((x, y, w, hh));
-                    let d_top = py - wt;
-                    let d_left = px - wl;
-                    let d_right = wr - (px + pw);
-                    let d_bottom = wb - (py + ph);
-                    let m = d_top.min(d_left).min(d_right).min(d_bottom);
-                    let dir = if m == d_top {
-                        3
-                    } else if m == d_left {
-                        1
-                    } else if m == d_right {
-                        2
-                    } else {
-                        4
-                    };
-                    self.collapse_to(dir);
+                    self.toggle_collapse();
                 }
             }
         }
-
         // 调试用：LC_MENU=1 直接打开右侧设置菜单（不用挪真光标），
         // LC_SUB=<序号> 顺带展开某个子菜单并保持不自动收起
         if let Ok(v) = std::env::var("LC_MENU") {
@@ -1880,165 +1704,11 @@ impl eframe::App for Launcher {
             std::process::exit(guard::EXIT_QUIT);
         }
 
-        // 只在窗口样式可能被重置的时候校正：每帧调 DwmSetWindowAttribute /
-        // SetWindowLongPtr 会触发 WM_STYLECHANGED / 重绘请求，导致静态时也一直刷帧
-        if let Some(h) = self.hwnd {
-            let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-            win::ensure_tool_window(hwnd);
-            if let Some((_, _, w, hh)) = win::get_rect(hwnd) {
-                // 窗口形状 = 这一帧真正画了东西的地方。胶囊条态只有那条胶囊（外加悬停
-                // 抬起来的那一小片）算本窗口，上面那一大片透明区直接从窗口里挖掉：
-                // 这样鼠标落在透明区时系统压根不会把点击给本窗口，而是交给下面的
-                // 资源管理器/桌面 —— WM_NCHITTEST 的 HTTRANSPARENT 只在同线程有效，不行。
-                let rr = 4;
-                // 启动预热：窗口还在隐藏状态，先把区域设成**整窗**，让整块表面先被清一遍
-                // （clear_color 是 alpha=0，等于把整块表面刷成「画过的透明」）。
-                // 这一步是为了后面：开面板/最大化时区域要从胶囊变大一整块 —— 只要那块
-                // 面积之前画过，变大时露出来的就是透明像素；没画过，露出来的就是这块
-                // 表面分配时残留的旧桌面/白底（你看到的「底下还有一个底框闪一下」）。
-                // 【白块根因·最终结论】窗口显示出来的那一瞬间，表面里还没有画过任何东西，
-                // DWM 会先摆一帧「建窗时的白底 + 原生标题栏」，而 eframe 的第一帧真正画
-                // 完要 200~300ms（编译着色器、传字体图集），这一帧白底就明显看得见。
-                // 所以：显示窗口时把区域压成 1×1（屏幕上只有 1 个像素，等于看不见），
-                // 让它在这期间把首帧画完、提交上去，并且盯够 450ms，再把区域放大成真形状。
-                // 放大时表面上已经是画好的内容，白底根本不会出现。
-                // 【白块根因·最终结论（外部逐帧取证得出）】
-                // 窗口区域（SetWindowRgn）决定了 DWM 只合成那一小块；**区域一旦变大，
-                // 新暴露的那块在 DWM 里根本没有已合成的画面，它会先摆一帧白底占位**
-                // （就是用户看到的白块/白窗/底框闪一下），等 eframe 下一帧画上去才消失。
-                // 而 eframe 的第一帧要 200~300ms（编译着色器 + 传字体图集），所以启动时
-                // 那一下白得特别明显。
-                // 解决办法：启动时先把窗口搬到**屏幕外**、区域给**整个窗口**，让它在这
-                // 期间把整块表面都画成透明并让 DWM 完整合成一遍；然后搬回真实位置，再
-                // 把区域缩成真实形状（缩小不会暴露新面积）。之后不管怎么放大区域
-                //（点田开面板），露出的都是已经合成过的透明像素，白底从机制上不可能出现。
-                // 【白块/白窗根因·最终结论（外部逐帧取证 + 时间线追踪得出）】
-                // 1) 窗口区域（SetWindowRgn）决定 DWM 只合成那一小块；区域一变大，
-                //    新暴露的那块在 DWM 里没有已合成的画面，它会先摆一帧白底占位
-                //    （用户看到的「白块 / 底框闪一下 / 白窗」），下一帧画上去才消失。
-                // 2) 窗口 hide 再 show、或者被搬到新位置，DWM 会丢掉已合成内容，
-                //    同样重摆一帧白底。
-                // 3) eframe 的第一帧要 200~300ms（编译着色器 + 传字体图集），启动时
-                //    那一下白窗特别明显。
-                // 所以：窗口建好后先 DWM 隐身（cloak，照常绘制但屏幕上看不见），区域
-                // 给整窗，让它在隐身状态下把整块表面画成透明、让 DWM 完整合成一遍；
-                // 然后把区域缩成真实形状（缩小不暴露新面积），最后才取消隐身 —— 屏幕
-                // 上出现的第一眼就是已经画好、区域也正确的那一帧。之后无论怎么放大
-                // 区域（点田开面板），露出的都是合成过的透明像素，白底不可能再出现。
-                if self.warm_stage < 2 {
-                    win::set_window_region(hwnd, w, hh, &[], 0);
-                    win::no_dwm_frame(hwnd);
-                    win::no_blur_frost(hwnd);
-                    self.reg_cache = (w, hh, -9, -1, -1, -1, -1);
-                    if !self.shown {
-                        win::set_alpha(hwnd, 1);
-                        win::open_show_gate();
-                        win::show_no_activate(hwnd);
-                        self.shown = true;
-                        self.warm_t0 = Some(std::time::Instant::now());
-                        win::trace("STAGE0 cloaked, painting transparent");
-                    }
-                    if self.warm_t0.map(|t| t.elapsed().as_millis() >= 600).unwrap_or(false) {
-                        self.warm_stage = 2;
-                        let kind2 = if self.collapsed != 0 {
-                            2
-                        } else if self.is_dock() && !self.dock_panel {
-                            1
-                        } else {
-                            0
-                        };
-                        let mut reg2: Vec<(i32, i32, i32, i32)> = Vec::new();
-                        if kind2 == 1 {
-                            let (dw, _) = self.dock_size();
-                            let cx = ((w - dw) / 2).max(0);
-                            let cy = (hh - DOCK_H).max(0);
-                            let band = 70;
-                            let x1 = (cx - 2).max(0);
-                            let y1 = (cy - band).max(0);
-                            let x2 = (cx + dw.min(w) + 2).min(w);
-                            let y2 = (cy + DOCK_H + 2).min(hh);
-                            reg2.push((x1, y1, (x2 - x1).max(0), (y2 - y1).max(0)));
-                        }
-                        win::set_window_region(hwnd, w, hh, &reg2, rr);
-                        self.reg_cache = (w, hh, kind2, -1, -1, -1, -1);
-                        win::prefill_dark(hwnd);
-                        win::set_alpha(hwnd, 255);
-                        win::trace("STAGE2 region set + uncloak");
-                    }
-                    ctx.request_repaint();
-                } else {
-                let kind = if self.collapsed != 0 {
-                    2
-                } else if self.is_dock() && !self.dock_panel {
-                    1
-                } else {
-                    0
-                };
-                // 【白块根因】窗口区域 = 「这一帧真正画了东西的地方」。区域一旦变大，
-                // SetWindowRgn 会立刻把这块新面积暴露给 DWM，而这块面积在上一次提交的
-                // 画面里根本没画过 —— 未初始化像素在这台机器上就是白色，于是闪一下白块，
-                // 下一帧画上去就没了。
-                // 所以：区域必须**恒定**。胶囊上方留一条固定高度、固定宽度的带子来托住
-                // 「抬起的图标 + 头顶名字」，这条带子跟悬停哪一格无关，换图标时区域不变，
-                // 不存在新暴露的像素，白块从机制上就不可能再出现。
-                let key = (w, hh, kind, -1, -1, -1, -1);
-                if key != self.reg_cache {
-                    self.reg_cache = key;
-                    let mut reg: Vec<(i32, i32, i32, i32)> = Vec::new();
-                    if kind == 1 {
-                        let (dw, _) = self.dock_size();
-                        let cx = ((w - dw) / 2).max(0);
-                        let cy = (hh - DOCK_H).max(0);
-                        // 胶囊本体四周多留 2px：窗口区域是 1 位硬裁剪，区域边界跟实际绘制
-                        // 之间会差 1px（DWM 内容有 1px 位移、GetRgnBox 又是开闭区间），
-                        // 差出来那一行就被裁成透明，透出桌面
-                        // 胶囊 + 上方固定 70px 带子（抬起 13px、放大 1.5 倍、头顶名字都在这条带子里）
-                        let band = 70;
-                        let x1 = (cx - 2).max(0);
-                        let y1 = (cy - band).max(0);
-                        let x2 = (cx + dw.min(w) + 2).min(w);
-                        let y2 = (cy + DOCK_H + 2).min(hh);
-                        reg.push((x1, y1, (x2 - x1).max(0), (y2 - y1).max(0)));
-                    }
-                    if let Ok(lp) = std::env::var("LC_LOG") {
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() % 100000)
-                            .unwrap_or(0);
-                        let mut s = format!(
-                            "[{}] frame={} win={}x{} kind={} reg={:?}",
-                            now, self.frame_no, w, hh, kind, reg
-                        );
-                        s.push('\n');
-                        use std::io::Write as _;
-                        if let Ok(mut f) = std::fs::OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(&lp)
-                        {
-                            let _ = f.write_all(s.as_bytes());
-                        }
-                    }
-                    // DWM 那圈方形边框会被 FRAMECHANGED 重置回来，这里跟着区域一起重压一次
-                    win::no_dwm_frame(hwnd);
-                    win::no_blur_frost(hwnd);
-                    win::set_window_region(hwnd, w, hh, &reg, rr);
-                    // 真正的形状设好之后还要等一帧：这一帧画完、提交上去，下一帧进来
-                    // 才把窗口显示出来。显示出来的第一眼就是已经画好的内容，不会先露
-                    // 一帧白底/原生标题栏（DWM 缓存里的建窗初始画面）
-                    if !self.shown && self.frame_no >= 6 {
-                        win::open_show_gate();
-                        win::show_no_activate(hwnd);
-                        self.shown = true;
-                        win::trace("SHOW after first painted frame");
-                    }
-                    // 区域一变就让整窗重刷一帧，避免「新露出来的那块还是上一帧的像素」
-                    ctx.request_repaint();
-                }
-                }
-            }
-        }
-
+        // ---------- 三个窗口各自摆位、各自显隐 ----------
+        // 菜单 = 主窗口，胶囊 = LC-Capsule 子窗口，把手 = LC-Handle 子窗口。
+        // 这里只负责把三个窗口放到该在的位置、定好形状和显隐；画什么在下面各画各的。
+        self.ensure_aux();
+        self.layout_three(ctx);
         // ---------- 拖拽四边/四角缩放 ----------
         let ptr = ctx.input(|i| i.pointer.hover_pos());
         if let Some(h) = self.hwnd {
@@ -2077,27 +1747,24 @@ impl eframe::App for Launcher {
                     }
                     hh = RESIZE_MIN_H;
                 }
+                // 拖边缩放：只改 cfg（面板宽高/位置），三个窗口下一帧各自跟着走，
+                // 不再直接改窗口尺寸（一边画一边变，就会露出白边）
+                let (wl, wt, wr, wb) = self.work_area();
+                let w = w.max(RESIZE_MIN_W);
+                let hh = hh.max(RESIZE_MIN_H);
+                self.cfg.w = w;
+                self.cfg.h = hh;
                 if self.is_dock() {
-                    // 胶囊条弹出的面板：窗口 = 面板 + 缝 + 胶囊，胶囊本体底边原地不动
-                    let (wl, wt, wr, wb) = win::work_area_of(hwnd);
-                    let wh = hh + DOCK_GAP + DOCK_H;
-                    let bottom = (rz.y0 + rz.h0 + DOCK_GAP + DOCK_H).min(wb);
-                    let wy = (bottom - wh).max(wt);
-                    let wx = x.clamp(wl, (wr - w).max(wl));
-                    win::set_rect(hwnd, wx, wy, w, wh);
-                    self.rect_snapshot = (wx, wy, w, wh);
-                    self.size = [w as f32, hh as f32];
+                    // 胶囊条弹出的面板：胶囊本体原地不动，面板往上长，中心对齐胶囊
                     let (dw, _) = self.dock_size();
-                    self.dock_pos = Some((wx + (w - dw) / 2, wy + wh - DOCK_H, dw, DOCK_H));
-                    self.cfg.w = w;
-                    self.cfg.h = hh.max(RESIZE_MIN_H);
-                    self.dirty_at = Some(std::time::Instant::now());
+                    let px = x.clamp(wl, (wr - w).max(wl));
+                    self.cfg.x = (px + w / 2 - dw / 2).clamp(wl, (wr - dw).max(wl));
                 } else {
-                    win::set_rect(hwnd, x, y, w, hh);
-                    self.rect_snapshot = (x, y, w, hh);
-                    self.size = [w as f32, hh as f32];
-                    self.dirty_at = Some(std::time::Instant::now());
+                    self.cfg.x = x.clamp(wl, (wr - w).max(wl));
+                    self.cfg.y = y.clamp(wt, (wb - hh).max(wt));
                 }
+                self.win_rect = [(0, 0, 0, 0); 3];
+                self.dirty_at = Some(std::time::Instant::now());
                 if self.rz_dbg.is_some() {
                     // 调试钩子模拟的拖拽：应用一次就结束
                     self.rz_dbg = None;
@@ -2135,7 +1802,10 @@ impl eframe::App for Launcher {
                     });
                     let pressed = ctx.input(|i| i.pointer.primary_pressed());
                     let on_btn = ptr
-                        .map(|pos| pos.y < TITLE_H + 2.0 && pos.x > self.size[0] - 44.0 * 3.0 - 8.0)
+                        .map(|pos| {
+                            pos.y < TITLE_H + 2.0
+                                && pos.x > self.panel_x0() + self.panel_w() - 44.0 * 3.0 - 8.0
+                        })
                         .unwrap_or(false);
                     if pressed && !on_btn && !self.menu_open && !self.view_menu {
                         if let Some((x0, y0, _, _)) = win::get_rect(hwnd) {
@@ -2333,86 +2003,19 @@ impl eframe::App for Launcher {
             _ => win::system_dark(),
         };
         let c = pal(dark);
-        let panel = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(self.size[0], self.size[1]));
+        // 窗口宽度可能是被胶囊撑大的；面板永远按 cfg.w 的宽度居中摆，
+        // 后面的排版全部相对 panel 这块矩形算，胶囊再长也影响不到菜单
+        let panel = Rect::from_min_size(
+            egui::pos2(self.panel_x0(), 0.0),
+            egui::vec2(self.panel_w(), self.size[1]),
+        );
+        let pl = panel.left();
 
-        // 这一帧「能点」的区域（屏幕坐标）：收起态就是那条把手，胶囊条态是胶囊本体，
-        // 面板打开时整块都算。透明的地方在系统层面直接穿透给下面的窗口。
-        if let Some(h) = self.hwnd {
-            let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-            if let Some((x, y, w, hh)) = win::get_rect(hwnd) {
-                let (dw, _) = self.dock_size();
-                let hit = if self.collapsed != 0 || !self.is_dock() || self.dock_panel {
-                    (x, y, w, hh)
-                } else {
-                    (x + (w - dw) / 2, y + hh - DOCK_H, dw, DOCK_H)
-                };
-                win::set_hit_rect(hit.0, hit.1, hit.2, hit.3);
-            }
-        }
-
-        // ---------- 收起态：只画贴边那条把手 ----------
-        if self.collapsed != 0 {
-            let p0 = ui.painter().clone();
-            let s = STRIP as f32;
-            // 收起态只按窗口自己的尺寸画这条把手，跟屏幕位置无关
-            // 露出的是窗口贴边那一侧：顶边时可见部分在窗口底部，底边收起时在窗口顶部
-            let bar = match self.collapsed {
-                1 => Rect::from_min_size(egui::pos2(panel.width() - s, 0.0), egui::vec2(s, panel.height())),
-                2 => Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(s, panel.height())),
-                4 => Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(panel.width(), s)),
-                _ => Rect::from_min_size(egui::pos2(0.0, panel.height() - s), egui::vec2(panel.width(), s)),
-            };
-            // 先判断鼠标是否真的停在这条把手上（以前写死 cfg.edge_hide，导致那条
-            // 3px 握把线一直画着，看起来就是一条黑线）
-            let mut hot = false;
-            let mut on_strip = false;
-            if let Some(h) = self.hwnd {
-                let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-                let cur = win::cursor_pos();
-                if let Some((x, y, w, hh)) = win::get_rect(hwnd) {
-                    let s2 = STRIP;
-                    let (bx, by, bw, bh) = match self.collapsed {
-                        1 => (x + w - s2, y, s2, hh),
-                        2 => (x, y, s2, hh),
-                        4 => (x, y, w, s2),
-                        _ => (x, y + hh - s2, w, s2),
-                    };
-                    hot = cur.0 >= bx && cur.0 < bx + bw && cur.1 >= by && cur.1 < by + bh;
-                    on_strip = cur.0 >= bx - 4
-                        && cur.0 < bx + bw + 4
-                        && cur.1 >= by - 4
-                        && cur.1 < by + bh + 4;
-                }
-            }
-            // 把手固定大小，不随窗口宽高拉伸（比原来粗一点、长一点，好找也好点）
-            let (phw, phh) = if self.collapsed == 1 || self.collapsed == 2 {
-                (6.0, 104.0)
-            } else {
-                (104.0, 6.0)
-            };
-            let pill = Rect::from_center_size(bar.center(), egui::vec2(phw, phh));
-            if hot {
-                // 悬停时略微放大一圈，给个「可以点」的反馈
-                p0.rect_filled(pill.expand(2.0), CornerRadius::same(4), Color32::from_rgb(72, 72, 72));
-            }
-            // 收起那条把手固定纯黑，不跟随深浅主题、不跟随窗口尺寸
-            p0.rect_filled(pill, CornerRadius::same(3), Color32::from_rgb(0, 0, 0));
-            let _ = dark;
-            // 鼠标移到这条把手上就展开
-            if self.cfg.edge_hide && on_strip {
-                self.expand();
-            }
-            ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            return;
-        }
-
-        // ---------- 胶囊条样式 ----------
-        // 窗口尺寸是恒定的叠放尺寸，胶囊本体永远画在窗口最下面那条上，
-        // 所以这里和「面板打开」那条路径用的是同一套坐标（self.size[1] = 面板高）
-        if self.is_dock() && !self.dock_panel {
-            self.dock_ui(ui, ctx, dark, c, self.size[1] + DOCK_GAP as f32);
+        // 菜单没开（收起成把手 / 只是那条胶囊）时，主窗口整块是藏着的：
+        // 这一帧只画两个子窗口，然后收尾
+        if !self.panel_shown() {
+            self.draw_aux(ctx, dark, c);
             self.housekeeping(ctx);
-
             return;
         }
 
@@ -2426,6 +2029,7 @@ impl eframe::App for Launcher {
         };
         glass_gradient(
             &p,
+            pl,
             panel.width(),
             panel.height(),
             RADIUS as f32,
@@ -2474,7 +2078,7 @@ impl eframe::App for Launcher {
         let tab_h = 24.0;
         for (k, &pi) in order.iter().enumerate() {
             let r = Rect::from_min_size(
-                egui::pos2(40.0 + k as f32 * (tab_w + GAP), (TITLE_H - tab_h) / 2.0),
+                egui::pos2(pl + 40.0 + k as f32 * (tab_w + GAP), (TITLE_H - tab_h) / 2.0),
                 egui::vec2(tab_w, tab_h),
             );
             let on = self.page == pi;
@@ -2508,7 +2112,7 @@ impl eframe::App for Launcher {
         let bw = 44.0;
         let mut win_btn: Option<usize> = None;
         for k in 0..3 {
-            let bx = panel.width() - bw * (3 - k) as f32;
+            let bx = panel.right() - bw * (3 - k) as f32;
             let r = Rect::from_min_size(egui::pos2(bx, 0.0), egui::vec2(bw, TITLE_H));
             let resp = ui.interact(r, Id::new(("wbtn", k)), Sense::click());
             let hov = resp.hovered();
@@ -2584,21 +2188,21 @@ impl eframe::App for Launcher {
             format!("{} · {}", VERSION, st)
         };
         p.text(
-            egui::pos2(panel.width() - bw * 3.0 - 10.0, TITLE_H / 2.0),
+            egui::pos2(panel.right() - bw * 3.0 - 10.0, TITLE_H / 2.0),
             Align2::RIGHT_CENTER,
             txt,
             FontId::new(11.5, FontFamily::Proportional),
             c.sub,
         );
         p.line_segment(
-            [egui::pos2(8.0, TITLE_H), egui::pos2(panel.width() - 8.0, TITLE_H)],
+            [egui::pos2(pl + 8.0, TITLE_H), egui::pos2(panel.right() - 8.0, TITLE_H)],
             Stroke::new(1.0, c.line),
         );
 
         // ---------- 工具栏 ----------
         let row_y = TITLE_H + (HEAD_H - HEAD_BTN) / 2.0;
         // 右侧按钮位置
-        let mut right = panel.width() - PAD;
+        let mut right = panel.right() - PAD;
         let more_btn = Rect::from_min_size(egui::pos2(right - HEAD_BTN, row_y), egui::vec2(HEAD_BTN, HEAD_BTN));
         right -= HEAD_BTN + GAP;
         let folder_btn = Rect::from_min_size(egui::pos2(right - HEAD_BTN, row_y), egui::vec2(HEAD_BTN, HEAD_BTN));
@@ -2753,7 +2357,7 @@ impl eframe::App for Launcher {
             }
             None => {
                 let sb = Rect::from_min_size(
-                    egui::pos2(PAD, row_y),
+                    egui::pos2(pl + PAD, row_y),
                     egui::vec2((right - PAD - GAP).max(120.0), HEAD_BTN),
                 );
                 p.rect_filled(sb, CornerRadius::same(15), c.field);
@@ -2834,21 +2438,53 @@ impl eframe::App for Launcher {
 
         p.line_segment(
             [
-                egui::pos2(8.0, TITLE_H + HEAD_H),
-                egui::pos2(panel.width() - 8.0, TITLE_H + HEAD_H),
+                egui::pos2(pl + 8.0, TITLE_H + HEAD_H),
+                egui::pos2(panel.right() - 8.0, TITLE_H + HEAD_H),
             ],
             Stroke::new(1.0, c.line),
         );
 
         // ---------- 内容 ----------
         let lay = self.layout();
-        // 多选时底部那条「已选 N 个 / 添加到胶囊 / 取消」浮条占 52px，
-        // 内容区要提前把这块让出来，否则最后一行图标的名字会被它压住看不见。
+        // 多选条已经移到标题栏下面那一行的左边，内容区不用再给它让位置，
+        // 最后一行图标的名字也不会再被压住了
         let vb_all = content_bottom(self.size[1]);
-        let vb = vb_all - if self.multi { 52.0 } else { 0.0 };
+        let vb = vb_all;
         let vtop = content_top();
-        let clip = Rect::from_min_max(egui::pos2(0.0, vtop), egui::pos2(panel.width(), vb));
+        let clip = Rect::from_min_max(egui::pos2(pl, vtop), egui::pos2(panel.right(), vb));
         let max_s = self.max_scroll(lay.content_h);
+        // 调试用：LC_LAYOUT=1 把排版关键数字落盘，看「最后一行名字被谁吃了」
+        if std::env::var("LC_LAYOUT").is_ok() {
+            let cw = self.cell_w();
+            let rh = self.row_h(cw);
+            let tile = self.tile_px();
+            let rows = self.visible().len().div_ceil(self.cols().max(1));
+            let last = lay.labels.last().map(|(r, _)| *r);
+            let drawn: Vec<(f32, f32)> = lay
+                .tiles
+                .iter()
+                .filter(|(r, _)| r.min.y <= vb && r.min.y + r.height() + 26.0 <= vb + 0.5)
+                .map(|(r, _)| (r.min.y, r.min.y + r.height() + 26.0))
+                .collect();
+            let s = format!(
+                "h={} rows={} cols={} rh={} tile={} content_h={} max_s={} scroll={} vb={} vtop={} labels={} last={:?} drawn={} drawn_last={:?}\n",
+                self.size[1],
+                rows,
+                self.cols(),
+                rh,
+                tile,
+                lay.content_h,
+                max_s,
+                self.scroll,
+                vb,
+                vtop,
+                lay.labels.len(),
+                last,
+                drawn.len(),
+                drawn.last()
+            );
+            let _ = std::fs::write(r"C:\Users\MS\AppData\Local\Temp\lc\layout.txt", s);
+        }
 
         // 滚动条几何：(轨道顶, 轨道高, 滑块高)。以前只画不响应鼠标，
         // 所以看着有滑块却点不动、拉不动。
@@ -2863,8 +2499,8 @@ impl eframe::App for Launcher {
         // 命中区比视觉上那根细线宽得多（右侧 16px），不然很难点中
         let sb_hit = sb_geo.map(|(ty, th, _)| {
             Rect::from_min_max(
-                egui::pos2(panel.width() - 16.0, ty - 4.0),
-                egui::pos2(panel.width(), ty + th + 4.0),
+                egui::pos2(panel.right() - 16.0, ty - 4.0),
+                egui::pos2(panel.right(), ty + th + 4.0),
             )
         });
 
@@ -2882,7 +2518,12 @@ impl eframe::App for Launcher {
             .unwrap_or(false);
         if let Some(pos) = pointer {
             self.hover = if clip.contains(pos) && !blocked && !on_sb {
-                lay.tiles.iter().find(|(r, _)| r.contains(pos)).map(|(_, i)| *i)
+                lay.tiles
+                    .iter()
+                    // 底边那块「连图标都没画」的区域不能还能点中
+                    .filter(|(r, _)| r.min.y + r.height() + 26.0 <= vb + 0.5)
+                    .find(|(r, _)| r.contains(pos))
+                    .map(|(_, i)| *i)
             } else {
                 None
             };
@@ -2908,15 +2549,40 @@ impl eframe::App for Launcher {
         }
         if pressed && !blocked && self.rz.is_none() {
             if let Some(pos) = pointer {
-                if pos.y < TITLE_H && pos.x < panel.width() - bw * 3.0 && pos.x > 32.0 {
+                if pos.y < TITLE_H && pos.x < panel.right() - bw * 3.0 && pos.x > pl + 32.0 {
                     // 标题栏空白处可拖动（页签区域除外）
-                    let tab_end = 40.0 + 2.0 * (tab_w + GAP);
+                    let tab_end = pl + 40.0 + 2.0 * (tab_w + GAP);
                     if pos.x > tab_end {
-                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                        // 标题栏属于「菜单」这个窗口，但拖动要连胶囊一起搬：
+                        // 记一对基准点，之后每帧改 cfg.x/cfg.y
+                        let (cx, cy) = win::cursor_pos();
+                        self.panel_drag = Some(((cx, cy), (self.cfg.x, self.cfg.y)));
                     }
                 }
             }
         }
+        // 标题栏拖动：整组（菜单 + 胶囊 + 把手）一起搬，只改 cfg
+        if let Some((from, base)) = self.panel_drag {
+            if win::lbutton_down() {
+                let (cx, cy) = win::cursor_pos();
+                let (wl, wt, wr, wb) = self.work_area();
+                let (mw, mh) = if self.is_dock() {
+                    let (dw, _) = self.dock_size();
+                    (dw, DOCK_H)
+                } else {
+                    (self.cfg.w, self.cfg.h)
+                };
+                self.cfg.x = (base.0 + cx - from.0).clamp(wl, (wr - mw).max(wl));
+                self.cfg.y = (base.1 + cy - from.1).clamp(wt, (wb - mh).max(wt));
+                self.win_rect = [(0, 0, 0, 0); 3];
+                self.dirty_at = Some(std::time::Instant::now());
+                ctx.request_repaint();
+            } else {
+                self.panel_drag = None;
+                self.cfg.save();
+            }
+        }
+
         // 调试用：LC_SCROLL=1 直接滚到底（拍长列表尾部的图标）
         if let Ok(v) = std::env::var("LC_SCROLL") {
             if v.trim() == "1" {
@@ -3028,8 +2694,12 @@ impl eframe::App for Launcher {
             }
         }
         let pc = p.with_clip_rect(clip);
+        // 网格视图里「图标 + 头顶名字」是一整块，名字占 26px。
+        // 底边只露出图标、名字正好被裁掉，看起来就像「最后一行的名字不见了」，
+        // 所以整块放不下就连图标一起不画，宁可底边留一点空白
+        let name_room = if self.view() == View::List { 0.0 } else { 26.0 };
         for (r, i) in lay.tiles.iter() {
-            if r.max.y + 24.0 < vtop || r.min.y > vb {
+            if r.max.y + 24.0 < vtop || r.min.y > vb || r.min.y + r.height() + name_room > vb + 0.5 {
                 continue;
             }
             let hot = self.hover == Some(*i);
@@ -3040,7 +2710,7 @@ impl eframe::App for Launcher {
                 let br = if self.view() == View::List {
                     Rect::from_min_size(
                         egui::pos2(PAD, r.center().y - 21.0),
-                        egui::vec2((self.size[0] - PAD * 2.0).max(10.0), 42.0),
+                        egui::vec2((panel.width() - PAD * 2.0).max(10.0), 42.0),
                     )
                 } else {
                     r.expand(5.0)
@@ -3073,7 +2743,7 @@ impl eframe::App for Launcher {
                     pc.rect_filled(
                         Rect::from_min_size(
                             egui::pos2(PAD, r.center().y - 21.0),
-                            egui::vec2((self.size[0] - PAD * 2.0).max(10.0), 42.0),
+                            egui::vec2((panel.width() - PAD * 2.0).max(10.0), 42.0),
                         ),
                         CornerRadius::same(10),
                         c.hover,
@@ -3109,7 +2779,10 @@ impl eframe::App for Launcher {
             }
         }
         for (r, i) in lay.labels.iter() {
-            if r.max.y + 44.0 < vtop || r.min.y > vb {
+            if r.max.y + 44.0 < vtop
+                || r.min.y > vb
+                || r.min.y + r.height() + name_room > vb + 0.5
+            {
                 continue;
             }
             if self.view() == View::List {
@@ -3167,7 +2840,7 @@ impl eframe::App for Launcher {
             let hot = sb_hover;
             let tw = if hot { 5.0 } else { 3.5 };
             let thumb = Rect::from_min_size(
-                egui::pos2(panel.width() - 8.0 - (tw - 3.5) / 2.0, track_y + (track_h - thumb_h) * t),
+                egui::pos2(panel.right() - 8.0 - (tw - 3.5) / 2.0, track_y + (track_h - thumb_h) * t),
                 egui::vec2(tw, thumb_h),
             );
             p.rect_filled(
@@ -3195,7 +2868,7 @@ impl eframe::App for Launcher {
                 self.multi = false;
                 self.sel.clear();
             }
-            let bw2 = 286.0;
+            let bw2: f32 = 320.0;
             let bar_bg = if dark {
                 Color32::from_rgba_unmultiplied(44, 47, 52, 253)
             } else {
@@ -3206,10 +2879,13 @@ impl eframe::App for Launcher {
             } else {
                 Color32::from_rgba_unmultiplied(0, 0, 0, 28)
             };
-            let bar = Rect::from_center_size(
-                egui::pos2(self.size[0] / 2.0, vb_all - 30.0),
-                egui::vec2(bw2, 40.0),
+            // 多选条放在「标题栏下面那一行」的左半边（搜索框左边那块空白），
+            // 不再浮在内容区底部——以前压在最后一行图标的名字上，名字就看不见了
+            let bar = Rect::from_min_size(
+                egui::pos2(pl + PAD, TITLE_H + (HEAD_H - 34.0) / 2.0),
+                egui::vec2(bw2.min(panel.width() - PAD * 2.0), 34.0),
             );
+            let _ = vb_all;
             p.rect_filled(bar, CornerRadius::same(12), bar_bg);
             p.rect_stroke(
                 bar,
@@ -3280,7 +2956,7 @@ impl eframe::App for Launcher {
             if t0.elapsed().as_millis() < 1500 {
                 let tw = txt.chars().count() as f32 * 12.5 + 28.0;
                 let tr = Rect::from_center_size(
-                    egui::pos2(panel.width() / 2.0, panel.height() - 44.0),
+                    egui::pos2(panel.center().x, panel.height() - 44.0),
                     egui::vec2(tw, 30.0),
                 );
                 p.rect_filled(tr, CornerRadius::same(15), Color32::from_rgba_unmultiplied(28, 30, 36, 238));
@@ -3319,7 +2995,7 @@ impl eframe::App for Launcher {
             let mw = 140.0;
             let mh = 12.0 + rows.len() as f32 * 32.0;
             let mr = Rect::from_min_size(
-                egui::pos2((view_btn.left()).min(panel.width() - mw - 8.0), view_btn.bottom() + 6.0),
+                egui::pos2((view_btn.left()).min(panel.right() - mw - 8.0), view_btn.bottom() + 6.0),
                 egui::vec2(mw, mh),
             );
             p.rect_filled(mr, CornerRadius::same(12), menu_bg);
@@ -3441,7 +3117,7 @@ impl eframe::App for Launcher {
             let top = (more_btn.bottom() + 6.0)
                 .min((self.size[1] - mh - 8.0).max(TITLE_H + 2.0));
             let mrect = Rect::from_min_size(
-                egui::pos2((more_btn.left() + BTN - mw).max(8.0), top),
+                egui::pos2((more_btn.left() + BTN - mw).max(pl + 8.0), top),
                 egui::vec2(mw, mh),
             );
             p.rect_filled(mrect, CornerRadius::same(12), menu_bg);
@@ -3547,10 +3223,10 @@ impl eframe::App for Launcher {
                 if !items.is_empty() {
                     let sw = 170.0;
                     let sh = 12.0 + items.len() as f32 * 30.0;
-                    let sx = if mrect.right() + sw + 4.0 <= panel.width() - 4.0 {
+                    let sx = if mrect.right() + sw + 4.0 <= panel.right() - 4.0 {
                         mrect.right() + 2.0
                     } else {
-                        (mrect.left() - sw - 2.0).max(4.0)
+                        (mrect.left() - sw - 2.0).max(pl + 4.0)
                     };
                     let sy0 = self.sub_y.min(panel.height() - sh - 6.0).max(4.0);
                     let sr = Rect::from_min_size(egui::pos2(sx, sy0), egui::vec2(sw, sh));
@@ -3836,7 +3512,7 @@ impl eframe::App for Launcher {
             let cw = 156.0;
             let ch = 12.0 + items.len() as f32 * 30.0;
             let mw = cw;
-            let x = st.pos.x.min(panel.width() - mw - 6.0).max(6.0);
+            let x = st.pos.x.min(panel.right() - mw - 6.0).max(pl + 6.0);
             let y = st.pos.y.min(panel.height() - ch - 6.0).max(6.0);
             let mrect = Rect::from_min_size(egui::pos2(x, y), egui::vec2(mw, ch));
             p.rect_filled(mrect, CornerRadius::same(10), menu_bg);
@@ -3979,11 +3655,9 @@ impl eframe::App for Launcher {
             }
         }
 
-        // 胶囊条点开的面板是叠在胶囊上面的：面板画完，再把那条胶囊补在它下面
-        if self.dock_stack() {
-            let y0 = self.size[1] + DOCK_GAP as f32;
-            self.dock_ui(ui, ctx, dark, c, y0);
-        }
+        // 面板画完，两个子窗口各画各的（胶囊 / 把手）
+        self.draw_aux(ctx, dark, c);
+
 
         // ---------- 窗口位置记忆 / 贴边收起 ----------
         self.housekeeping(ctx);
@@ -3993,329 +3667,477 @@ impl eframe::App for Launcher {
 
 impl Launcher {
     /// 窗口位置记忆 / 贴边收起 / 拖出屏幕回夹（两种样式共用）
-    fn housekeeping(&mut self, ctx: &egui::Context) {
-        if std::env::var("LC_DEBUG").is_ok() {
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if let Some(h) = self.hwnd {
-                let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-                let r = win::get_rect(hwnd).unwrap_or((-1, -1, -1, -1));
-                let c = win::cursor_pos();
-                let s = format!(
-                    "frame={} rect={:?} cur={:?} col={} vis={} zoom={} drag={} panel={} seen={} cool_ms={} outside={:?}\n",
-                    n,
-                    r,
-                    c,
-                    self.collapsed,
-                    win::is_visible(hwnd),
-                    self.zoom_back.is_some(),
-                    self.drag_off.is_some(),
-                    self.dock_panel,
-                    self.panel_seen_inside,
-                    self.expanded_at.map(|t| t.elapsed().as_millis()).unwrap_or(0),
-                    self.outside_since.map(|t| t.elapsed().as_millis())
-                );
-                let _ = std::fs::write(r"C:\Users\MS\AppData\Local\Temp\lc\dbg.txt", s);
-            }
-        }
-        // 拖动没收尾（在窗口外松手、消息丢了）会把 drag_off 一直挂着，
-        // 挂着的时候面板不收、胶囊也不动，看起来就是「卡住了收不回去」
+    fn housekeeping(&mut self, ctx: &egui::Context) {        // 拖动没收尾（在窗口外松手、消息丢了）会把 drag_off 一直挂着
         if self.drag_off.is_some() && !win::lbutton_down() {
             self.drag_off = None;
             self.drag_from = None;
             win::release_capture();
         }
-        if let Some(h) = self.hwnd {
-            let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
-            let visible = win::is_visible(hwnd);
-            if let Some((x, y, w, hh)) = win::get_rect(hwnd) {
-                if visible && (x, y, w, hh) != self.rect_snapshot && self.collapsed == 0 {
-                    self.rect_snapshot = (x, y, w, hh);
-                    // 胶囊条的窗口恒定含「面板那一块」，self.size 只留面板那一块
-                    self.size = [
-                        w as f32,
-                        if self.is_dock() {
-                            self.cfg.h as f32
-                        } else {
-                            hh as f32
-                        },
-                    ];
-                    self.dirty_at = Some(std::time::Instant::now());
-                }
-                // 一直在记着胶囊本体自己的位置（窗口底边居中那条），从面板收回来时用它复位
-                if visible && self.is_dock() && self.collapsed == 0 {
-                    let (dw, _) = self.dock_size();
-                    self.dock_pos = Some((x + (w - dw) / 2, y + hh - DOCK_H, dw, DOCK_H));
-                }
-            }
-            if let Some(t) = self.dirty_at {
-                if t.elapsed().as_millis() > 600 && self.last_save.elapsed().as_millis() > 600 {
-                    let (x, y, w, hh) = self.rect_snapshot;
-                    // 胶囊条状态下窗口尺寸是「面板+胶囊」的，不能覆盖掉面板自己的宽高；
-                    // 只把胶囊本体的位置记下来，下次启动还在原地
-                    if self.is_dock() {
-                        if let Some((bx, by, _, _)) = self.dock_pos {
-                            self.cfg.x = bx;
-                            self.cfg.y = by;
-                        }
-                    } else {
-                        self.cfg.x = x;
-                        self.cfg.y = y;
-                        self.cfg.w = w;
-                        self.cfg.h = hh;
-                    }
-                    self.cfg.save();
-                    self.last_save = std::time::Instant::now();
-                    self.dirty_at = None;
-                }
-            }
-            // 不能拖出屏幕：展开状态下把窗口夹回工作区
-            if visible && self.collapsed == 0 && self.zoom_back.is_none() {
-                if let Some((x, y, w, hh)) = win::get_rect(hwnd) {
-                    let (wl, wt, wr, wb) = win::work_area_of(hwnd);
-                    let cx = x.clamp(wl, (wr - w).max(wl));
-                    let cy = y.clamp(wt, (wb - hh).max(wt));
-                    if cx != x || cy != y {
-                        win::move_to(hwnd, cx, cy);
-                        self.rect_snapshot = (cx, cy, w, hh);
-                    }
-                }
-            }
-
-            // 胶囊条点出来的完整面板：鼠标移开就自己缩回胶囊条。
-            // 不能把这块面板当普通窗口去做「贴边收起」——那样会把它压成一条把手，
-            // 然后鼠标正好落在把手上又展开，面板在中间反复弹，位置就乱了
-            if self.is_dock() && self.dock_panel && self.collapsed == 0 && visible {
-                if let Some((x, y, w, hh)) = win::get_rect(hwnd) {
-                    let cur = win::cursor_pos();
-                    // 窗口恒定是「面板 + 胶囊」的叠放尺寸，鼠标在透明区里也算走开；
-                    // 只认面板那一块和下面那条胶囊本体
-                    let (dw, _) = self.dock_size();
-                    let in_panel = cur.0 >= x
-                        && cur.0 < x + w
-                        && cur.1 >= y
-                        && cur.1 < y + self.cfg.h;
-                    let cy0 = y + hh - DOCK_H;
-                    let cx0 = x + (w - dw) / 2;
-                    let in_caps = cur.0 >= cx0
-                        && cur.0 < cx0 + dw
-                        && cur.1 >= cy0
-                        && cur.1 < cy0 + DOCK_H;
-                    let inside = in_panel || in_caps;
-                    if inside {
-                        self.panel_seen_inside = true;
-                    }
-                    // 刚从托盘菜单/胶囊点开的这一下，鼠标还在托盘那边，
-                    // 给 900ms 宽限，别刚打开就被判「鼠标走了」立刻收回去；
-                    // 从托盘打开的那次鼠标可能压根没进来过，再放宽到 4s 让它有工夫挪过来
-                    let el = self
-                        .expanded_at
-                        .map(|t| t.elapsed().as_millis())
-                        .unwrap_or(u128::MAX);
-                    let cool = el < 900 || (!self.panel_seen_inside && el < 4000);
-                    if !inside && !cool && self.drag_off.is_none()
-                        && std::env::var("LC_PANEL").is_err()
-                    {
-                        // 同样不在这里改尺寸，登记给下一帧开头
-                        self.want_panel = Some(false);
-                        ctx.request_repaint();
-                    }
-                    // 【面板不收起的根因】面板开着的时候这个函数在上面就 return 了，
-                    // 原来只有「鼠标已经在外面」的那一帧才请求重绘。而鼠标一旦滑出窗口，
-                    // 窗口就收不到任何鼠标消息 —— 万一最后一帧正好被 900ms 宽限挡掉
-                    //（`cool` 为真），就再也没有下一帧来重新判断，面板于是一直挂着不缩回，
-                    // 表现就是「有时候不自动收起来」。所以只要面板还开着，就保持 120ms 轮询。
-                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
-                }
-                return;
-            }
-
-            // 贴边收起 / 移开鼠标收起 / 靠近露出条展开
-            if self.cfg.edge_hide && visible && self.zoom_back.is_none() {
-                let cur = win::cursor_pos();
-                if let Some((x, y, w, hh)) = win::get_rect(hwnd) {
-                    if self.collapsed == 0 {
-                        let (wl, wt, wr, wb) = win::work_area_of(hwnd);
-                        // 判「鼠标还在不在」用的是**胶囊本体**那一块的坐标，不是整个窗口矩形。
-                        // 胶囊条样式的窗口还常驻着上方那一大块透明区（面板/抬图标的地方），
-                        // 拿整窗算的话鼠标停在透明区里也会被判成「还在里面」，
-                        // 于是明明走开了、胶囊就是不收起。
-                        let (bx, by, bw, bh) = if self.is_dock() {
-                            let (dw, _) = self.dock_size();
-                            (
-                                x + ((w - dw) / 2).max(0),
-                                y + hh - DOCK_H,
-                                dw.min(w),
-                                DOCK_H,
-                            )
-                        } else {
-                            (x, y, w, hh)
-                        };
-                        // 缓冲圈：鼠标只在边缘一两个像素外抖动也算「还在窗口里」，
-                        // 再加展开后 400ms 的静默期，避免收起/展开来回跳。
-                        // 胶囊条样式上方那条 70px 是「图标抬起来 + 头顶名字」的带子，
-                        // 鼠标停在那条带子里也算还在胶囊上，不能算走开
-                        let m = 8;
-                        let top_pad = if self.is_dock() { 70 } else { 0 };
-                        let mut inside = cur.0 >= bx - m
-                            && cur.0 < bx + bw + m
-                            && cur.1 >= by - top_pad - m
-                            && cur.1 < by + bh + m;
-                        // 调试用：LC_KEEPOPEN=1 时不自动收起，方便截图看悬停态
-                        if std::env::var("LC_KEEPOPEN").is_ok() {
-                            inside = true;
-                        }
-                        // 【「移开鼠标有时不收起」的根源】只要还展开着又开着「移开自动收起」，
-                        // 就必须自己保持心跳。鼠标一旦滑出窗口，窗口再也收不到任何鼠标消息，
-                        // 靠消息驱动的话这一帧就是最后一帧，"鼠标已经走开"这个判断再也不会执行，
-                        // 表现就是胶囊条（或整个面板）一直挂着不缩回去
-                        ctx.request_repaint_after(std::time::Duration::from_millis(120));
-                        let cool = self
-                            .expanded_at
-                            .map(|t| t.elapsed().as_millis() < 400)
-                            .unwrap_or(false);
-                        let touching_top = by <= wt + 2;
-                        let touching_left = bx <= wl + 2;
-                        let touching_right = bx + bw >= wr - 2;
-                        let touching_bottom = by + bh >= wb - 2;
-                        // 一半已经跑到工作区外（比如被拖到任务栏底下），也当贴边处理
-                        let mostly_out = by >= wb - 2
-                            || bx >= wr - 2
-                            || by + bh <= wt + 2
-                            || bx + bw <= wl + 2;
-                        if !inside && !cool && self.drag_off.is_none() && self.pin_drag.is_none() {
-                            let flush = touching_top
-                                || touching_left
-                                || touching_right
-                                || touching_bottom
-                                || mostly_out;
-                            // 不在边上（比如拖到屏幕中间、或者差几点没贴住）时，
-                            // 鼠标离开满 800ms 也按最近的那条边收起来，
-                            // 否则会出现「一直挂在那、收不回去、看不到把手」
-                            let wait = if flush {
-                                0
-                            } else {
-                                let now = std::time::Instant::now();
-                                let since = *self.outside_since.get_or_insert(now);
-                                if since.elapsed().as_millis() >= 800 {
-                                    0
-                                } else {
-                                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
-                                    1
-                                }
-                            };
-                            if wait == 0 {
-                                self.outside_since = None;
-                                let d_top = by - wt;
-                                let d_left = bx - wl;
-                                let d_right = wr - (bx + bw);
-                                let d_bottom = wb - (by + bh);
-                                let m2 = d_top.min(d_left).min(d_right).min(d_bottom);
-                                let dir = if m2 == d_top {
-                                    3
-                                } else if m2 == d_left {
-                                    1
-                                } else if m2 == d_right {
-                                    2
-                                } else {
-                                    4
-                                };
-                                self.collapse_to(dir);
-                            }
-                        } else {
-                            self.outside_since = None;
-                        }
-                    } else {
-                        let s = STRIP;
-                        let (bx, by, bw, bh) = match self.collapsed {
-                            1 => (x + w - s, y, s, hh),
-                            2 => (x, y, s, hh),
-                            4 => (x, y, w, s),
-                            _ => (x, y + hh - s, w, s),
-                        };
-                        if cur.0 >= bx && cur.0 < bx + bw && cur.1 >= by && cur.1 < by + bh {
-                            self.expand();
-                        }
-                    }
-                }
+        // 整组拖动（菜单标题栏）松手
+        if self.panel_drag.is_some() && !win::lbutton_down() {
+            self.panel_drag = None;
+            self.cfg.save();
+        }
+        // 位置/尺寸改了之后延时落盘
+        if let Some(t) = self.dirty_at {
+            if t.elapsed().as_millis() > 600 && self.last_save.elapsed().as_millis() > 600 {
+                self.cfg.save();
+                self.last_save = std::time::Instant::now();
+                self.dirty_at = None;
             }
         }
 
-        // 静态时不要定时重绘：只有「需要轮询」的状态才约下一次唤醒，
-        // 平时靠鼠标/键盘事件驱动，空闲 CPU 归零。
+        if self.collapsed != 0 {
+            // 收起态：真正的悬停判断在把手窗口里做，这里只留一条心跳
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            return;
+        }
+
+        if self.is_dock() {
+            let cur = win::cursor_pos();
+            let inside = |r: (i32, i32, i32, i32), m: i32| {
+                cur.0 >= r.0 - m && cur.0 < r.0 + r.2 + m && cur.1 >= r.1 - m && cur.1 < r.1 + r.3 + m
+            };
+            let band = self.dock_target();
+            let in_caps = inside(band, 8);
+            let in_panel = self.dock_panel && inside(self.panel_target(), 8);
+            let keep = std::env::var("LC_KEEPOPEN").is_ok();
+            let el = self
+                .expanded_at
+                .map(|t| t.elapsed().as_millis())
+                .unwrap_or(u128::MAX);
+            if self.dock_panel {
+                if in_panel || in_caps {
+                    self.panel_seen_inside = true;
+                }
+                let cool = el < 900 || (!self.panel_seen_inside && el < 4000);
+                if !in_panel
+                    && !in_caps
+                    && !cool
+                    && self.drag_off.is_none()
+                    && self.panel_drag.is_none()
+                    && std::env::var("LC_PANEL").is_err()
+                    && !keep
+                {
+                    // 鼠标离开面板/胶囊：缩回胶囊条（只改状态，窗口不搬）
+                    self.want_panel = Some(false);
+                    ctx.request_repaint();
+                }
+                // 面板开着就保持 120ms 心跳：鼠标滑出窗口之后窗口收不到任何消息
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            } else if self.cfg.edge_hide && !keep {
+                let cool = el < 400;
+                if !in_caps && !cool && self.drag_off.is_none() && self.pin_drag.is_none() {
+                    let since = *self.outside_since.get_or_insert(std::time::Instant::now());
+                    if since.elapsed().as_millis() >= 800 {
+                        self.outside_since = None;
+                        self.toggle_collapse();
+                    }
+                } else {
+                    self.outside_since = None;
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        }
+
+        // 更新进度/提示这种低频状态保持轮询；静态时靠鼠标消息驱动，空闲 CPU 归零
         let mut poll_ms: u64 = 0;
         match update::phase() {
             update::Phase::Checking | update::Phase::Downloading(_) => poll_ms = 400,
             _ => {}
         }
         if self.dirty_at.is_some() {
-            // 等 600ms 再写配置，需要醒来一次
             poll_ms = 200;
         }
         if self.toast.is_some() {
             poll_ms = 150;
         }
-        // 展开状态下保持一个很低频的轮询：鼠标从窗口里滑出去时窗口收不到任何
-        // 鼠标消息，不主动醒一下就会一直不收起
-        if self.collapsed == 0 && self.cfg.edge_hide {
-            // 展开状态下 150ms 醒一次：鼠标从窗口滑出去时窗口收不到任何消息，\n            // 全靠这个轮询发现「已经离开了」。以前是 300ms，收起来就有一阵子迟钝感。\n            poll_ms = if poll_ms == 0 { 150 } else { poll_ms.min(150) };
+        if self.collapsed == 0 && self.is_dock() {
+            poll_ms = if poll_ms == 0 { 150 } else { poll_ms.min(150) };
         }
         if poll_ms > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(poll_ms));
         }
     }
 
+    // ================= 三个独立窗口：菜单 / 胶囊 / 把手 =================
+    //
+    // 结构（这一版的核心）：
+    //   * 主窗口（self.hwnd）   = 菜单（面板），尺寸恒等于面板 cfg.w × cfg.h
+    //   * 子窗口 LC-Capsule     = 胶囊条，尺寸 = 胶囊宽 × (DOCK_POP + DOCK_H)
+    //   * 子窗口 LC-Handle      = 收起后的把手，128×10 或 10×128
+    // 三个窗口各有自己的 HWND、位置、区域，互不影响：胶囊再长也不会把菜单拉宽，
+    // 菜单再大也不会把胶囊挤窄，收起把手不会碰到另外两个。
+    // 显隐不用 Hide/Show（那会让 DWM 丢掉已合成画面、重摆一帧白底），
+    // 而是「分层窗口 alpha=0/255 + WS_EX_TRANSPARENT 鼠标穿透」。
+
+    fn work_area(&self) -> (i32, i32, i32, i32) {
+        match self.hwnd {
+            Some(h) => win::work_area_of(windows::Win32::Foundation::HWND(h as *mut _)),
+            None => win::work_area(),
+        }
+    }
+
+    fn panel_shown(&self) -> bool {
+        !self.is_dock() || (self.dock_panel && self.collapsed == 0)
+    }
+
+    /// 菜单窗口该在的矩形：宽度永远 = 面板自己的 cfg.w（跟胶囊多长完全无关），
+    /// 水平方向以胶囊中心对齐，垂直方向贴在胶囊上方，留一条 DOCK_GAP 的缝
+    fn panel_target(&self) -> (i32, i32, i32, i32) {
+        let (wl, wt, wr, wb) = self.work_area();
+        let w = self.cfg.w.max(PANEL_MIN_W);
+        let h = self.cfg.h.max(RESIZE_MIN_H);
+        if !self.is_dock() {
+            let x = self.cfg.x.clamp(wl, (wr - w).max(wl));
+            let y = self.cfg.y.clamp(wt, (wb - h).max(wt));
+            return (x, y, w, h);
+        }
+        let (dw, _) = self.dock_size();
+        let cx = self.cfg.x + dw / 2;
+        let x = (cx - w / 2).clamp(wl, (wr - w).max(wl));
+        let y = (self.cfg.y - DOCK_GAP - h).clamp(wt, (wb - h).max(wt));
+        (x, y, w, h)
+    }
+
+    /// 胶囊窗口该在的矩形：比胶囊本体高一条 DOCK_POP（留给抬起的图标和名字）。
+    /// 贴屏幕下半边时这条留在胶囊上方，贴上半边时留在下方。
+    fn dock_target(&self) -> (i32, i32, i32, i32) {
+        let (dw, _) = self.dock_size();
+        let (_, wt, _, wb) = self.work_area();
+        let lower = (self.cfg.y + DOCK_H / 2) >= (wt + wb) / 2;
+        let y = if lower { self.cfg.y - DOCK_POP } else { self.cfg.y };
+        (self.cfg.x, y, dw, DOCK_POP + DOCK_H)
+    }
+
+    /// 胶囊本体（不含那条放名字的透明带）在屏幕上的矩形
+    fn dock_body(&self) -> (i32, i32, i32, i32) {
+        let (dw, _) = self.dock_size();
+        (self.cfg.x, self.cfg.y, dw, DOCK_H)
+    }
+
+    /// 把手窗口该在的矩形：贴最近的那条边，中心和胶囊中心对齐
+    fn strip_target(&self) -> (i32, i32, i32, i32) {
+        let (wl, wt, wr, wb) = self.work_area();
+        let (dw, _) = self.dock_size();
+        let cx = (self.cfg.x + dw / 2).clamp(wl, wr);
+        let cy = self.cfg.y + DOCK_H / 2;
+        match self.collapsed {
+            1 => (wl, (cy - 64).clamp(wt, (wb - 128).max(wt)), STRIP, 128),
+            2 => (wr - STRIP, (cy - 64).clamp(wt, (wb - 128).max(wt)), STRIP, 128),
+            3 => ((cx - 64).clamp(wl, (wr - 128).max(wl)), wt, 128, STRIP),
+            _ => ((cx - 64).clamp(wl, (wr - 128).max(wl)), wb - STRIP, 128, STRIP),
+        }
+    }
+
+    /// 找回两个子窗口（winit 建窗口有延迟，找不到就下一帧再试）并装上样式
+    fn ensure_aux(&mut self) {
+        if self.dock_hwnd.is_none() {
+            if let Some(h) = win::find_by_title(T_DOCK) {
+                self.dock_hwnd = Some(h.0 as isize);
+                self.dock_ready = false;
+                self.win_rect[1] = (0, 0, 0, 0);
+            }
+        }
+        if self.strip_hwnd.is_none() {
+            if let Some(h) = win::find_by_title(T_STRIP) {
+                self.strip_hwnd = Some(h.0 as isize);
+                self.strip_ready = false;
+                self.win_rect[2] = (0, 0, 0, 0);
+            }
+        }
+        let ico = app_icon_path();
+        for slot in 0..2 {
+            let (h, ready) = if slot == 0 {
+                (self.dock_hwnd, self.dock_ready)
+            } else {
+                (self.strip_hwnd, self.strip_ready)
+            };
+            let Some(h) = h else { continue };
+            if ready {
+                continue;
+            }
+            let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
+            // winit 还没把窗口尺寸设好之前不要动它（那时候拿到的 hwnd 可能还是 1×1）
+            match win::get_rect(hwnd) {
+                Some((_, _, w, hh)) if w <= 2 && hh <= 2 => continue,
+                None => continue,
+                _ => {}
+            }
+            win::hook_style(hwnd);
+            win::force_popup_style(hwnd);
+            win::set_tool_window(hwnd);
+            win::no_dwm_frame(hwnd);
+            win::no_blur_frost(hwnd);
+            win::set_app_icon(hwnd, &ico);
+            win::set_topmost(hwnd, true);
+            win::set_click_through(hwnd, true);
+            win::set_alpha(hwnd, 0);
+            self.shown_state[if slot == 0 { 1 } else { 2 }] = 0;
+            if slot == 0 {
+                self.dock_ready = true;
+            } else {
+                self.strip_ready = true;
+            }
+        }
+    }
+
+    /// 每帧把三个窗口摆到位、按状态决定显示/隐藏（只在变化时才调 win32）
+    fn layout_three(&mut self, ctx: &egui::Context) {
+        let p = self.panel_target();
+        let d = if self.is_dock() {
+            Some(self.dock_target())
+        } else {
+            None
+        };
+        let s = if self.is_dock() && self.collapsed != 0 {
+            Some(self.strip_target())
+        } else {
+            None
+        };
+        let show_panel = self.panel_shown();
+        let show_dock = self.is_dock() && self.collapsed == 0;
+        let show_strip = s.is_some();
+
+        // ---------- 菜单（主窗口） ----------
+        if let Some(h) = self.hwnd {
+            let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
+            if self.win_rect[0] != p {
+                self.win_rect[0] = p;
+                win::set_rect(hwnd, p.0, p.1, p.2, p.3);
+                // 区域恒定 = 整窗（v0.7.29 的结论）：区域一变，新露出来的那圈在 DWM
+                // 里没有已合成画面，会先摆一帧白底 —— 就是「打开菜单闪一下亮白边」
+                win::set_window_region(hwnd, p.2, p.3, &[], RADIUS as i32);
+                self.reg_cache = (p.2, p.3, REG_FULL, -1, -1, -1, -1);
+            }
+            self.size = [p.2 as f32, p.3 as f32];
+            self.rect_snapshot = p;
+            // 预热：surface 画过几帧之前一直藏着（alpha=0 + 鼠标穿透），
+            // 否则露出来的第一眼就是建窗口那会儿的白底
+            if self.warm_stage < 2 {
+                if self.warm_t0.is_none() {
+                    self.warm_t0 = Some(std::time::Instant::now());
+                }
+                let done = self
+                    .warm_t0
+                    .map(|t| t.elapsed().as_millis() >= 450)
+                    .unwrap_or(false)
+                    && self.frame_no >= 6;
+                if done {
+                    self.warm_stage = 2;
+                    win::open_show_gate();
+                    win::show_no_activate(hwnd);
+                    self.shown = true;
+                    self.shown_at = Some(std::time::Instant::now());
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+            if self.warm_stage >= 2 {
+                let st: i8 = if show_panel { 1 } else { 0 };
+                if self.shown_state[0] != st {
+                    self.shown_state[0] = st;
+                    win::set_click_through(hwnd, st == 0);
+                    win::set_alpha(hwnd, if st == 1 { 255 } else { 0 });
+                    if st == 1 {
+                        // 面板压在胶囊上面：先抬胶囊、再抬面板
+                        if let Some(dh) = self.dock_hwnd {
+                            win::set_topmost(windows::Win32::Foundation::HWND(dh as *mut _), true);
+                        }
+                        win::set_topmost(hwnd, self.want_topmost());
+                        win::show_no_activate(hwnd);
+                    }
+                }
+            }
+        }
+
+        // ---------- 胶囊 ----------
+        if let Some(dt) = d {
+            if let Some(h) = self.dock_hwnd {
+                if self.dock_ready {
+                    let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
+                    if self.win_rect[1] != dt {
+                        self.win_rect[1] = dt;
+                        win::set_rect(hwnd, dt.0, dt.1, dt.2, dt.3);
+                        win::set_window_region(hwnd, dt.2, dt.3, &[], 0);
+                    }
+                    let st: i8 = if show_dock && self.frame_no > 6 { 1 } else { 0 };
+                    if self.shown_state[1] != st {
+                        self.shown_state[1] = st;
+                        win::set_click_through(hwnd, st == 0);
+                        win::set_alpha(hwnd, if st == 1 { 255 } else { 0 });
+                        if st == 1 {
+                            win::set_topmost(hwnd, true);
+                        }
+                    }
+                }
+            }
+        } else if let Some(h) = self.dock_hwnd {
+            // 不是胶囊条样式：胶囊窗口整块藏掉
+            if self.shown_state[1] != 0 {
+                self.shown_state[1] = 0;
+                let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
+                win::set_click_through(hwnd, true);
+                win::set_alpha(hwnd, 0);
+            }
+        }
+
+        // ---------- 把手 ----------
+        if let Some(st) = s {
+            if let Some(h) = self.strip_hwnd {
+                if self.strip_ready {
+                    let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
+                    if self.win_rect[2] != st {
+                        self.win_rect[2] = st;
+                        win::set_rect(hwnd, st.0, st.1, st.2, st.3);
+                        win::set_window_region(hwnd, st.2, st.3, &[], 0);
+                    }
+                    let stt: i8 = if show_strip && self.frame_no > 6 { 1 } else { 0 };
+                    if self.shown_state[2] != stt {
+                        self.shown_state[2] = stt;
+                        win::set_click_through(hwnd, stt == 0);
+                        win::set_alpha(hwnd, if stt == 1 { 255 } else { 0 });
+                        if stt == 1 {
+                            win::set_topmost(hwnd, true);
+                        }
+                    }
+                }
+            }
+        } else if let Some(h) = self.strip_hwnd {
+            if self.shown_state[2] != 0 {
+                self.shown_state[2] = 0;
+                let hwnd = windows::Win32::Foundation::HWND(h as *mut _);
+                win::set_click_through(hwnd, true);
+                win::set_alpha(hwnd, 0);
+            }
+        }
+    }
+
+    /// 画两个子窗口：胶囊、把手。每个窗口各画各的，互不掺和
+    fn draw_aux(&mut self, ctx: &egui::Context, dark: bool, c: Pal) {
+        if !self.is_dock() {
+            return;
+        }
+        // ---------- 胶囊窗口 ----------
+        let dt = self.dock_target();
+        let vb = egui::ViewportBuilder::default()
+            .with_title(T_DOCK)
+            .with_decorations(false)
+            .with_titlebar_shown(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_always_on_top()
+            .with_position([dt.0 as f32, dt.1 as f32])
+            .with_inner_size([dt.2 as f32, dt.3 as f32]);
+        let this: &mut Self = self;
+        let _ = ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("lc-capsule"),
+            vb,
+            |ui, _cls| {
+                // 每帧先把整块表面写一遍（alpha=1/255）：没被写过的像素在少数驱动上
+                // 会被当成白色显示出来
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(dt.2 as f32, dt.3 as f32),
+                    ),
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 1),
+                );
+                if this.collapsed == 0 {
+                    let cc = ui.ctx().clone();
+                    this.dock_ui(ui, &cc, dark, c, 0.0);
+                }
+            },
+        );
+
+        // ---------- 把手窗口 ----------
+        // 没在收起态也每帧调用一次：immediate viewport 只要这一帧不调用就会被销毁，
+        // 下次收起又得重建窗口（新 HWND + 新的白底一帧）
+        let st = self.strip_target();
+        let vb2 = egui::ViewportBuilder::default()
+            .with_title(T_STRIP)
+            .with_decorations(false)
+            .with_titlebar_shown(false)
+            .with_transparent(true)
+            .with_resizable(false)
+            .with_taskbar(false)
+            .with_always_on_top()
+            .with_position([st.0 as f32, st.1 as f32])
+            .with_inner_size([st.2 as f32, st.3 as f32]);
+        let this: &mut Self = self;
+        let _ = ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("lc-handle"),
+            vb2,
+            |ui, _cls| {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(st.2 as f32, st.3 as f32),
+                    ),
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 1),
+                );
+                if this.collapsed != 0 {
+                    this.strip_ui(ui);
+                }
+            },
+        );
+    }
+
+    /// 把手里那条黑条：悬停给一点反馈，鼠标压上来就展开
+    fn strip_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let p = ui.painter().clone();
+        let r = Rect::from_min_size(egui::pos2(0.0, 0.0), ui.max_rect().size());
+        let cur = win::cursor_pos();
+        let (sx, sy, sw, sh) = self.strip_target();
+        let hot = cur.0 >= sx - 4
+            && cur.0 < sx + sw + 4
+            && cur.1 >= sy - 4
+            && cur.1 < sy + sh + 4;
+        let bar = if self.collapsed == 1 || self.collapsed == 2 {
+            Rect::from_center_size(r.center(), egui::vec2(6.0, 104.0))
+        } else {
+            Rect::from_center_size(r.center(), egui::vec2(104.0, 6.0))
+        };
+        if hot {
+            p.rect_filled(
+                bar.expand(2.0),
+                CornerRadius::same(4),
+                Color32::from_rgb(72, 72, 72),
+            );
+        }
+        // 收起那条把手固定纯黑，不跟随深浅主题
+        p.rect_filled(bar, CornerRadius::same(3), Color32::BLACK);
+        if hot && self.cfg.edge_hide {
+            self.expand();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    }
     /// 胶囊条样式：左侧田字按钮（展开全部应用）+ 右侧最多 5 个固定图标
     /// y0 = 这条胶囊在窗口里的纵向起点（叠在面板下面时由调用方给面板高度）
     fn dock_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, dark: bool, c: Pal, y0: f32) {
         let p = ui.painter().clone();
         // 每帧先清空，只有真的画出抬起的图标/名字时才重新填
         self.hover_reg = None;
-        let w = self.size[0];
-        // 窗口比胶囊本体高一条 LABEL_H：贴屏幕下半边时这条留在胶囊上方（放应用名），
-        // 贴上半边时挪到胶囊下方，保证名字始终朝着屏幕内侧、不会被屏幕边缘切掉。
-        // 注意：这里不能用「离工作区底边 ≤12px」来判断——任务栏一改高度/自动隐藏，
-        // 工作区底边就对不上窗口底边，判断会翻车，名字行被算到底部，
-        // 胶囊只占窗口上面 74px、下面留 20px 透明空带，看着就是「胶囊底部多了一条把手」。
-        let glued_bottom = self
-            .hwnd
-            .and_then(|q| {
-                let hw = windows::Win32::Foundation::HWND(q as *mut _);
-                let (_, wt, _, wb) = win::work_area_of(hw);
-                win::get_rect(hw).map(|(_, y, _, h2)| (y + h2 / 2) >= (wt + wb) / 2)
-            })
-            .unwrap_or(true);
-        // 窗口比胶囊本体高一条 DOCK_POP：贴屏幕下半边时这条留在胶囊上方，
-        // 贴上半边时挪到胶囊下方。这条透明区专门给「抬起来的那个图标 + 应用名」用，
-        // 图标抬起时画在这层上，可以高出胶囊条本体，不受胶囊条高度限制。
-        let glued_bottom = self
-            .hwnd
-            .and_then(|q| {
-                let hw = windows::Win32::Foundation::HWND(q as *mut _);
-                let (_, wt, _, wb) = win::work_area_of(hw);
-                win::get_rect(hw).map(|(_, y, _, h2)| (y + h2 / 2) >= (wt + wb) / 2)
-            })
-            .unwrap_or(true);
-        // 胶囊条自己在窗口里的纵向起点。dock 样式的窗口尺寸恒定是「面板 + 缝 + 胶囊」
-        // 的叠放尺寸，胶囊本体永远贴着窗口底边：开关面板时这个 y0 一个字都不变，
-        // 所以胶囊和里面的图标不会有任何位移
-        let oy = if self.is_dock() {
-            y0
-        } else if glued_bottom {
-            DOCK_POP as f32
-        } else {
-            0.0
+        // 这个函数画的是「胶囊窗口」——它自己的窗口只有胶囊那么大，
+        // 所以 w 就是胶囊宽度，不再需要按面板宽度居中
+        let w = self.dock_size().0 as f32;
+        // 贴屏幕下半边时，放名字那条透明带留在胶囊上方；贴上半边时留在下方
+        let glued_bottom = {
+            let (_, wt, _, wb) = self.work_area();
+            (self.cfg.y + DOCK_H / 2) >= (wt + wb) / 2
         };
+        let oy = if glued_bottom { DOCK_POP as f32 } else { 0.0 };
         let ph = DOCK_H as f32;
         // dock 样式：胶囊条保持自己的宽度（不跟着面板拉长），在窗口里居中摆
-        let sw = if self.is_dock() {
-            (self.dock_size().0 as f32).min(w)
-        } else {
-            w
-        };
-        // 面板正开在胶囊上面时，上面那一片就是面板内容，图标抬起来会糊到面板上，
+        let sw = w;
+        // 面板正开在胶囊上面时，上面那一片是面板内容，图标抬起来会糊到面板上，
         // 这种状态只做高亮；面板收起时上面那片是透明的，图标照旧顶出去、名字浮在头顶
         let can_lift = !(self.is_dock() && self.dock_panel);
+        let _ = y0;
         let sx0 = ((w - sw) * 0.5).max(0.0);
         // 四边小圆角（以前是 ph/2 的大圆头）
         let r = 10.0;
@@ -4359,11 +4181,14 @@ impl Launcher {
 
         let pad = 10.0;
         let gap = 10.0;
-        // 排版：1 格田字 + m 格图标（一个图标都没有时也留一格，用来放「右键加图标」的淡圈）
-        // 以前这里把田字按两格算（slot*2.0），算出来的行宽比胶囊宽，整行被挤到左边，
-        // 淡圈也就顶到了胶囊外面
-        let nin = self.pinned_idx().len().max(1) as f32;
-        let slot = ((sw - pad * 2.0 - gap * nin) / (1.0 + nin)).clamp(30.0, DOCK_SLOT as f32);
+        // 排版：1 格田字 + m 格图标。一个图标都没有时就是「只有田字按钮」的短胶囊，
+        // 不再留空位画提示圈（用户明确不要那个圈）
+        let nin = self.pinned_idx().len() as f32;
+        let slot = if nin <= 0.0 {
+            DOCK_SLOT as f32
+        } else {
+            ((sw - pad * 2.0 - gap * nin) / (1.0 + nin)).clamp(24.0, DOCK_SLOT as f32)
+        };
         // 图标行在胶囊条里居中（胶囊条比图标行宽时不会全挤在左边）
         let row_w = pad * 2.0 + slot * (1.0 + nin) + gap * nin;
         let rx = sx0 + ((sw - row_w) * 0.5).max(0.0);
@@ -4441,69 +4266,43 @@ impl Launcher {
         // ---------- 拖动：只有按在空白处才拖，按图标不动窗口 ----------
         let ldown = ctx.input(|i| i.pointer.primary_down());
 
-        let hwnd = self
-            .hwnd
-            .map(|h| windows::Win32::Foundation::HWND(h as *mut _));
         if start_drag && self.drag_off.is_none() {
             if let Some(q) = ptr {
                 let on_icon = (0..pinned.len()).any(|k| cell_of(k).contains(q));
-                // 先把「按在哪」判断清楚（interact_pos，按下那一帧也有值），
-                // 按在田字或图标上就不算拖动，避免点一下就把胶囊条挪几个像素
-                // 叠在面板下面时不去搬窗口（搬动会把面板一起拖走，说不清拖的是哪个）
-                // 叠在面板上面时不去搬窗口（搬动会把面板一起拖走，说不清拖的是哪个）；
-                // 另外只认胶囊本体那一条上的空白，上面那一大片透明区不参与拖动
+                // 按在田字或图标上就不算拖动；只认胶囊本体那一条上的空白
                 let in_band = q.y >= oy - 2.0 && q.y <= oy + ph + 2.0;
                 let blank = !ghot && !on_icon && !grid.contains(q) && !self.dock_panel && in_band;
                 if blank {
-                    if let (Some(h), Some((x, y, _, _))) = (hwnd, hwnd.and_then(win::get_rect)) {
-                        let (cx, cy) = win::cursor_pos();
-                        self.drag_off = Some((cx - x, cy - y));
-                        self.drag_from = Some((cx, cy));
-                        win::set_capture(h);
-                    }
+                    let (cx, cy) = win::cursor_pos();
+                    // 抓取点相对「胶囊本体左上角」的偏移（cfg 才是唯一位置来源）
+                    self.drag_off = Some((cx - self.cfg.x, cy - self.cfg.y));
+                    self.drag_from = Some((cx, cy));
                 }
             }
         }
-        if let Some((ox, oy)) = self.drag_off {
+        if let Some((ox, oy2)) = self.drag_off {
             if ldown {
                 let (cx, cy) = win::cursor_pos();
-                // 手抖 1~2 像素不算拖动，超过 3 像素才真的开始搬窗口
+                // 手抖 1~2 像素不算拖动，超过 3 像素才真的开始搬
                 let far = match self.drag_from {
                     Some((fx, fy)) => (cx - fx).abs().max((cy - fy).abs()) > 3,
                     None => true,
                 };
                 if far {
                     self.drag_from = None;
-                    if let Some(h) = hwnd {
-                        win::move_to(h, cx - ox, cy - oy);
-                        if let Some((x, y, w2, h2)) = win::get_rect(h) {
-                            self.rect_snapshot = (x, y, w2, h2);
-                        }
-                    }
+                    let (wl, wt, wr, wb) = self.work_area();
+                    let (dw, _) = self.dock_size();
+                    self.cfg.x = (cx - ox).clamp(wl, (wr - dw).max(wl));
+                    self.cfg.y = (cy - oy2).clamp(wt, (wb - DOCK_H).max(wt));
+                    self.rect_snapshot = (self.cfg.x, self.cfg.y, dw, DOCK_H);
+                    self.dirty_at = Some(std::time::Instant::now());
                     ctx.request_repaint();
                 }
             } else {
                 self.drag_off = None;
                 self.drag_from = None;
                 win::release_capture();
-                if let Some(h) = hwnd {
-                    // 松手后先把胶囊夹回工作区，别让它半个身子压在任务栏下面
-                    let (wl, wt, wr, wb) = win::work_area_of(h);
-                    if let Some((x, y, w2, h2)) = win::get_rect(h) {
-                        let cx = x.clamp(wl, (wr - w2).max(wl));
-                        let cy = y.clamp(wt, (wb - h2).max(wt));
-                        if cx != x || cy != y {
-                            win::move_to(h, cx, cy);
-                        }
-                        self.rect_snapshot = (cx, cy, w2, h2);
-                        let (dw, _) = self.dock_size();
-                        let body = (cx + (w2 - dw) / 2, cy + h2 - DOCK_H, dw, DOCK_H);
-                        self.dock_pos = Some(body);
-                        self.cfg.x = body.0;
-                        self.cfg.y = body.1;
-                        self.cfg.save();
-                    }
-                }
+                self.cfg.save();
                 ctx.request_repaint();
             }
         }
@@ -4919,23 +4718,7 @@ impl Launcher {
             }
         }
 
-        // 一个图标都没有时画个淡圈，提示可以右键往这里加
-        if pinned.is_empty() {
-            for k in 0..1 {
-                let x = rx + pad + slot + gap + k as f32 * (slot + gap);
-                let cell = Rect::from_min_size(egui::pos2(x, cy - slot / 2.0), egui::vec2(slot, slot));
-                // 半径压进这一格里，别顶出胶囊边（否则超出窗口的部分会被裁成半圆）
-                p.circle_stroke(
-                    cell.center(),
-                    (slot / 2.0 - 3.0).min(23.0).max(8.0),
-                    Stroke::new(1.0, if dark {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 44)
-                    } else {
-                        Color32::from_rgba_unmultiplied(0, 0, 0, 34)
-                    }),
-                );
-            }
-        }
+        // 一个图标都没有时不画任何提示图形：胶囊里只留田字按钮（用户要求那个淡圈去掉）
 
         // 本帧的点击判定已经用完，可以把「刚拖过」的标记清掉了
         if self.pin_drag.is_none() {
@@ -4958,6 +4741,7 @@ fn corner_inset(y: f32, r: f32, h: f32) -> f32 {
 
 fn glass_gradient(
     p: &egui::Painter,
+    x: f32,
     w: f32,
     h: f32,
     r: f32,
@@ -4969,7 +4753,7 @@ fn glass_gradient(
     // 边缘不会出现“半覆盖”的缝，桌面颜色也就透不出来了
     let a0 = a_bottom.clamp(0.05, 1.0);
     p.rect_filled(
-        Rect::from_min_size(egui::pos2(-1.0, -1.0), egui::vec2(w + 2.0, h + 2.0)),
+        Rect::from_min_size(egui::pos2(x - 1.0, -1.0), egui::vec2(w + 2.0, h + 2.0)),
         CornerRadius::same(r as u8),
         Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), (a0 * 255.0) as u8),
     );
@@ -4998,8 +4782,8 @@ fn glass_gradient(
             base.b(),
             (a * 255.0).clamp(0.0, 255.0) as u8,
         );
-        mesh.colored_vertex(egui::pos2(inset, y), c);
-        mesh.colored_vertex(egui::pos2(w - inset, y), c);
+        mesh.colored_vertex(egui::pos2(x + inset, y), c);
+        mesh.colored_vertex(egui::pos2(x + w - inset, y), c);
     }
     let n = ys.len() - 1;
     for k in 0..n {

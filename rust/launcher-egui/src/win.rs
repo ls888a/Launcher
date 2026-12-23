@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_RESTORE, SW_SHOWNORMAL, SW_SHOWMINIMIZED, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     WS_EX_TOOLWINDOW, SHOW_WINDOW_CMD, EnumWindows, GetClassNameW, SetForegroundWindow,
     GWL_STYLE, WS_CAPTION, WS_THICKFRAME, WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX,
-    GWLP_WNDPROC, WNDPROC, CallWindowProcW, DefWindowProcW, GetWindowThreadProcessId,
+    GWLP_WNDPROC, WNDPROC, CallWindowProcW, DefWindowProcW, GetWindowThreadProcessId, FindWindowW,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateSolidBrush, RedrawWindow, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
@@ -255,8 +255,17 @@ pub fn taskbar_delete_tab(hwnd: HWND) {
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 
-static OLD_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static OUR_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+/// 每个自己窗口的原窗口过程（现在有菜单/胶囊/把手三个窗口，不能只存一个）
+static OLDS: std::sync::Mutex<Vec<(isize, isize)>> = std::sync::Mutex::new(Vec::new());
+
+fn old_proc_of(hwnd: isize) -> isize {
+    OLDS
+        .lock()
+        .ok()
+        .and_then(|v| v.iter().find(|(h, _)| *h == hwnd).map(|(_, p)| *p))
+        .unwrap_or(0)
+}
 
 /// 「这层窗口里哪一块能点」：屏幕坐标 (x, y, w, h)。
 /// 胶囊条窗口常驻「面板 + 胶囊」的叠放尺寸，面板收起来时上面那一大片是透明的，
@@ -430,13 +439,32 @@ unsafe extern "system" fn launcher_wndproc(
                 }
             }
         }
-        let old = OLD_WNDPROC.load(Ordering::Relaxed);
+        let old = old_proc_of(hwnd.0 as isize);
         let ours = OUR_WNDPROC.load(Ordering::Relaxed);
         if old != 0 && old != ours {
             let f: WNDPROC = std::mem::transmute(old);
             return CallWindowProcW(f, hwnd, msg, w, l);
         }
         DefWindowProcW(hwnd, msg, w, l)
+    }
+}
+
+/// 按标题找本进程自己创建的窗口（每个 UI 都是独立窗口，靠标题区分）
+pub fn find_by_title(title: &str) -> Option<HWND> {
+    unsafe {
+        let t = HSTRING::from(title);
+        let h = FindWindowW(None, &t).ok()?;
+        // 必须是自己进程的窗口（同标题别的进程也可能有）
+        let mut pid: u32 = 0;
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(
+            h,
+            Some(&mut pid),
+        );
+        if pid == windows::Win32::System::Threading::GetCurrentProcessId() {
+            Some(h)
+        } else {
+            None
+        }
     }
 }
 
@@ -481,23 +509,22 @@ unsafe extern "system" fn enum_cb_find(h: HWND, l: LPARAM) -> BOOL {
 
 /// 装一次窗口过程钩子（只装一次；多线程同时调用也安全）
 pub fn hook_style(hwnd: HWND) {
-    static INSTALLING: AtomicIsize = AtomicIsize::new(0);
     unsafe {
-        // 只允许一个线程进来装；装过就直接返回，绝不重复链式挂接
-        if INSTALLING
-            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
+        // 三个窗口（菜单/胶囊/把手）各自装一次；同一个窗口重复调用不重复挂接
         OUR_WNDPROC.store(launcher_wndproc as usize as isize, Ordering::SeqCst);
         let ours = OUR_WNDPROC.load(Ordering::SeqCst);
         let cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if cur == 0 || cur == ours {
             return;
         }
-        // 先把原窗口过程记下来，再挂自己的，避免中间有消息进来时找不到下游
-        OLD_WNDPROC.store(cur, Ordering::SeqCst);
+        // 先把原窗口过程记下来（按窗口分别记），再挂自己的
+        if let Ok(mut v) = OLDS.lock() {
+            if let Some(e) = v.iter_mut().find(|(h, _)| *h == hwnd.0 as isize) {
+                e.1 = cur;
+            } else {
+                v.push((hwnd.0 as isize, cur));
+            }
+        }
         let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ours);
         set_dark_class_brush(hwnd);
         // 装钩子的这一刻就把窗口做成「不可见的分层窗口」+ 1×1 区域：
@@ -591,6 +618,19 @@ pub fn set_cloak(hwnd: HWND, on: bool) {
     }
 }
 
+
+/// 鼠标穿透开关（WS_EX_TRANSPARENT）：开着的窗口完全不接收鼠标消息，
+/// 点击直接落到下面的窗口/桌面上。用于「窗口还在、内容也画着，但这一刻不该被点到」。
+pub fn set_click_through(hwnd: HWND, on: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let want = 0x20isize; // WS_EX_TRANSPARENT
+        let ex2 = if on { ex | want } else { ex & !want };
+        if ex2 != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex2);
+        }
+    }
+}
 /// 用「分层窗口 + 整窗 alpha」当作显示开关。
 ///
 /// 为什么不用 DWM cloak：实测 cloak 期间 DWM 根本不去取窗口的新画面，一取消隐身
@@ -891,6 +931,15 @@ pub fn is_visible(hwnd: HWND) -> bool {
 
 /// 屏幕坐标下的鼠标位置
 pub fn cursor_pos() -> (i32, i32) {
+    // 调试用：LC_FAKECUR="x,y" 假装鼠标停在那个屏幕坐标上。
+    // 本机在某些情况下 SetCursorPos 会失败（光标被锁住），自动截图验收
+    // 就靠这个把「鼠标在胶囊里」的状态造出来
+    if let Ok(v) = std::env::var("LC_FAKECUR") {
+        let p: Vec<i32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        if p.len() == 2 {
+            return (p[0], p[1]);
+        }
+    }
     unsafe {
         let mut p = POINT::default();
         let _ = GetCursorPos(&mut p);

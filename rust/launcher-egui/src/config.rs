@@ -150,11 +150,12 @@ impl Config {
                     }
                 }
                 "pins" => {
+                    // 以前这里写死 .take(5)：胶囊条最多只能存 5 个图标，
+                    // 第 6 个开始「这次能用、下次启动就没了」——用户加一堆图标时分不清是自己没加上
                     c.pins = v
                         .split(',')
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty())
-                        .take(5)
                         .collect()
                 }
                 _ => {}
