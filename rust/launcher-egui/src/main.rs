@@ -175,14 +175,10 @@ struct Pal {
     line: Color32,
 }
 
-const POS_LIST: [(&str, &str); 8] = [
+const POS_LIST: [(&str, &str); 4] = [
     ("bottom", "屏幕底部"),
     ("top", "屏幕顶部"),
     ("center", "屏幕居中"),
-    ("topleft", "左上角"),
-    ("bottomleft", "左下角"),
-    ("topright", "右上角"),
-    ("bottomright", "右下角"),
     ("remember", "记住上次位置"),
 ];
 
@@ -199,10 +195,6 @@ fn sub_items(si: usize, cfg: &Config) -> Vec<(String, bool)> {
         0 => vec![
             ("双击打开".into(), cfg.click == "double"),
             ("单击打开".into(), cfg.click == "single"),
-        ],
-        1 => vec![
-            ("自动最小化面板".into(), cfg.start_hide),
-            ("面板保持不动".into(), !cfg.start_hide),
         ],
         2 => vec![
             ("小".into(), cfg.icon == 32),
@@ -1160,7 +1152,6 @@ impl Launcher {
             0 => {
                 self.cfg.click = if i == 0 { "double".into() } else { "single".into() };
             }
-            1 => self.cfg.start_hide = i == 0,
             2 => {
                 self.cfg.icon = [32, 48, 64][i.min(2)];
                 self.tex_size = 0;
@@ -1169,7 +1160,7 @@ impl Launcher {
                 self.fit_to_grid();
             }
             3 => {
-                self.cfg.startpos = POS_LIST[i.min(7)].0.to_string();
+                self.cfg.startpos = POS_LIST[i.min(POS_LIST.len() - 1)].0.to_string();
                 // 选了就立刻按新位置摆好：胶囊模式摆胶囊那条，面板模式摆面板，
                 // 再按新几何重选最近边收起/展开
                 self.reflow_to_startpos(false);
@@ -3131,17 +3122,6 @@ impl eframe::App for Launcher {
                 if single { "单击" } else { "双击" }.into(),
                 false,
             ));
-            rows.push((
-                11,
-                "启动后".into(),
-                if self.cfg.start_hide {
-                    "自动最小化面板"
-                } else {
-                    "面板保持不动"
-                }
-                .into(),
-                false,
-            ));
             rows.push((12, "图标大小".into(), icon_label.into(), false));
             rows.push((17, "菜单显示".into(), grid_label(&self.cfg), false));
             rows.push((
@@ -3972,6 +3952,9 @@ impl Launcher {
             win::set_topmost(hwnd, true);
             win::set_click_through(hwnd, true);
             win::set_alpha(hwnd, 0);
+            // 这会儿窗口还看不见（alpha 0）：把 DWM 缓存的「建窗时带标题栏的
+            // 旧 frame」丢掉重算，免得胶囊/把手第一次露出来时带一条标题条
+            win::rebuild_frame(hwnd);
             self.shown_state[if slot == 0 { 1 } else { 2 }] = 0;
             if slot == 0 {
                 self.dock_ready = true;
@@ -4091,8 +4074,13 @@ impl Launcher {
                     && self.frame_no >= 6;
                 if done {
                     self.warm_stage = 2;
+                    // 先把「看得见」的 alpha 设好、再把窗口显示出来：反过来的话，
+                    // 会有一帧「窗口已经显示、alpha 还是 1/255」的状态，
+                    // 之后的显隐切换更容易在 DWM 里抖出一块没画过的白面
+                    win::set_alpha(hwnd, 255);
                     win::open_show_gate();
                     win::show_no_activate(hwnd);
+                    win::dwm_flush();
                     self.shown = true;
                     self.shown_at = Some(std::time::Instant::now());
                 } else {
@@ -5308,6 +5296,9 @@ fn main() -> eframe::Result<()> {
                 // 区域先缩成 1×1：窗口万一这时候被显示出来也只有 1 个像素，
                 // 不会露出整块白底和原生标题栏
                 win::seed_tiny_region(h);
+                // 这时窗口还看不见（alpha=1 + 1×1 区域），把 DWM 缓存的
+                // 「带标题栏的旧 frame」丢掉重算，之后第一次显示就不会再冒出标题条
+                win::rebuild_frame(h);
                 return;
             }
         }

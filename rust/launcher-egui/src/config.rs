@@ -164,6 +164,15 @@ impl Config {
         if c.style != "dock" {
             c.style = "panel".into();
         }
+        // 「启动位置」里的四个角（topleft/bottomleft/topright/bottomright）已经从菜单里去掉，
+        // 老配置里要是还留着这几个值，菜单会显示成「记住上次位置」但实际还摆在角上，
+        // 看着像菜单没生效。这里统一归到底部，和菜单里能选的值保持一致。
+        if !matches!(
+            c.startpos.as_str(),
+            "bottom" | "top" | "center" | "remember"
+        ) {
+            c.startpos = "bottom".into();
+        }
         c
     }
 

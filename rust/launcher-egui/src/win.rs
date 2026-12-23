@@ -36,8 +36,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
     SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
     SW_RESTORE, SW_SHOWNORMAL, SW_SHOWMINIMIZED, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WS_EX_TOOLWINDOW, SHOW_WINDOW_CMD, EnumWindows, GetClassNameW, SetForegroundWindow,
-    GWL_STYLE, WS_CAPTION, WS_THICKFRAME, WS_SYSMENU, WS_MINIMIZEBOX, WS_MAXIMIZEBOX,
+    WS_EX_TOOLWINDOW, SHOW_WINDOW_CMD, EnumWindows, GetClassNameW, GetWindowTextLengthW,
+    SetForegroundWindow,
+    GWL_STYLE, WS_CAPTION, WS_CHILD, WS_POPUP, WS_THICKFRAME, WS_SYSMENU, WS_MINIMIZEBOX,
+    WS_MAXIMIZEBOX,
     GWLP_WNDPROC, WNDPROC, CallWindowProcW, DefWindowProcW, GetWindowThreadProcessId, FindWindowW,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -341,19 +343,22 @@ pub fn seed_pending() -> bool {
     SEED_PENDING.load(Ordering::SeqCst) != 0
 }
 
-/// 建窗时立刻把窗口区域缩成 1×1 的一小点（只做一次）。
-/// 这样 winit 自己 ShowWindow 的那一刻窗口在屏幕上也只占 1 个像素，
-/// 什么白底、什么原生标题栏都露不出来；等 ui() 画过几帧以后再放大到真形状，
-/// 那时表面上已经是画过的透明像素了。
+/// 建窗时的「先藏住」处理（只做一次）。
+///
+/// 老做法是把窗口区域缩成 1×1，等 ui() 画过几帧再放大回真形状。这套方案在
+/// Win10/11 上有个副作用：区域放大那一瞬间，新露出来的那一大块在 DWM 里还没有
+/// 已合成的画面，会先摆一帧白底 —— 用户看到的就是「启动时一块白板闪一下就没了」。
+/// （和当年「打开菜单闪一下亮白边」是同一类毛病。）
+///
+/// 现在窗口是 WS_POPUP + 分层窗口，整体 alpha 压到 1/255 就已经完全看不见了，
+/// 不需要再靠区域去剪。所以这里只确认一遍 alpha，**不动区域**：区域自始至终
+/// 等于整窗，启动过程中就不会有「新露出来的那块」。
 pub fn seed_tiny_region(hwnd: HWND) {
     if SEEDED.swap(1, Ordering::SeqCst) != 0 {
         return;
     }
-    if let Some((_, _, w, h)) = get_rect(hwnd) {
-        set_window_region(hwnd, w, h, &[(0, 0, 1, 1)], 0);
-        SEED_PENDING.store(1, Ordering::SeqCst);
-        trace(&format!("SEED 1x1 win={w}x{h}"));
-    }
+    set_alpha(hwnd, 1);
+    trace("SEED alpha-only (no region shrink)");
 }
 
 pub fn open_show_gate() {
@@ -381,6 +386,13 @@ fn dbg(msg: &str) {
 const WM_ERASEBKGND_MSG: u32 = 0x0014;
 const WM_NCPAINT_MSG: u32 = 0x0085;
 const WM_NCLBUTTONDOWN_MSG: u32 = 0x00A1;
+const WM_NCACTIVATE_MSG: u32 = 0x0086;
+/// Win10/11 的 UAH（User Access Helper）在窗口被激活时会单独发这两条消息，
+/// 让窗口「用自己的主题画标题栏 / 边框」。它们**不看样式位**，就算 WS_CAPTION
+/// 早被摘掉也照画不误 —— 这就是「点一下标题栏/田字，窗口上方冒出一条带
+/// 『启动器』『LC-Capsule』字样的浅色条、还多一圈方框」的真正来源。
+const WM_NCUAHDRAWCAPTION_MSG: u32 = 0x0AE3;
+const WM_NCUAHDRAWFRAME_MSG: u32 = 0x0AE4;
 
 unsafe extern "system" fn launcher_wndproc(
     hwnd: HWND,
@@ -405,6 +417,13 @@ unsafe extern "system" fn launcher_wndproc(
                 new &= !frame;
                 std::ptr::write_unaligned(p.add(1), new);
             }
+            // winit 每帧都会把自己的样式重新套一遍，套的时候不带 WS_POPUP。
+            // 在这里顺手补上（而不是等下一帧再去补），DWM 算非客户区的那个瞬间
+            // 看到的就已经是 POPUP 样式，不会有机会画出一圈边框。
+            if new & WS_POPUP.0 == 0 {
+                new = (new & !WS_CHILD.0) | WS_POPUP.0;
+                std::ptr::write_unaligned(p.add(1), new);
+            }
         }
         if msg == 0x0018 && w.0 != 0 && SHOW_GATE.load(Ordering::SeqCst) == 0 {
             // 闸门关着：先把整体 alpha 压到看不见，再把窗口藏回去，等于没显示过
@@ -426,6 +445,22 @@ unsafe extern "system" fn launcher_wndproc(
             0x0010 => trace("MSG CLOSE"),
             0x0086 => trace("MSG ACTIVATE"),
             _ => {}
+        }
+        if msg == WM_NCUAHDRAWCAPTION_MSG || msg == WM_NCUAHDRAWFRAME_MSG {
+            // UAH 要求「把标题栏/边框画出来」：一律拒绝，屏幕上一个像素都不给它画。
+            // 这是激活瞬间那条浅色标题条的直接来源，必须在这里拦掉。
+            trace(if msg == WM_NCUAHDRAWCAPTION_MSG {
+                "BLOCK NCUAHDRAWCAPTION"
+            } else {
+                "BLOCK NCUAHDRAWFRAME"
+            });
+            return LRESULT(0);
+        }
+        if msg == WM_NCACTIVATE_MSG {
+            // 激活/失活不让系统重画非客户区（DefWindowProc 会顺手画标题栏）。
+            // 返回 TRUE = 已经处理好，系统就不再画边框；内容我们自己每帧重画。
+            trace("BLOCK NCACTIVATE repaint");
+            return LRESULT(1);
         }
         if msg == WM_ERASEBKGND_MSG {
             // 背景一律不擦：窗口类的背景刷是白色的，交给它擦就是用户看到的白块/白窗
@@ -512,8 +547,19 @@ unsafe extern "system" fn enum_cb_find(h: HWND, l: LPARAM) -> BOOL {
                     Some(&mut wpid),
                 );
                 if wpid == windows::Win32::System::Threading::GetCurrentProcessId() {
-                    *out = h.0 as isize;
-                    return BOOL(0);
+                    // winit 在同一个类名下还会建一个隐藏的「事件目标」窗口（16×16、没标题）。
+                    // 它排在前面，不能把它当成主窗口去改样式，否则真正的窗口反而没人管。
+                    // 这里只认「有标题 + 面积像个真窗口」的那个。
+                    if GetWindowTextLengthW(h) > 0 {
+                        let mut r = RECT::default();
+                        if GetWindowRect(h, &mut r).is_ok()
+                            && r.right - r.left >= 64
+                            && r.bottom - r.top >= 24
+                        {
+                            *out = h.0 as isize;
+                            return BOOL(0);
+                        }
+                    }
                 }
             }
         }
@@ -556,7 +602,76 @@ pub fn hook_style(hwnd: HWND) {
 /// 它就会照着 WS_CAPTION 把原生标题栏和那圈方框画出来 —— 用户看到的就是
 /// 「窗口外面多一圈方框、还带个『启动器』标题栏」。摘掉这些位之后，
 /// 就算重新算，也没有标题栏可画。
+/// 让 DWM 彻底不渲染这个窗口的非客户区（标题栏 / 边框 / 圆角阴影）。
+/// 只靠摘样式位不够：DWM 建窗那一刻会缓存一份「frame 样式」，窗口被激活时
+/// 会照缓存再画一遍标题栏。这条属性把 NC 渲染整个关掉（同一个 hwnd 只设一次）。
+pub fn no_nc_rendering(hwnd: HWND) {
+    static DONE: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+    let key = hwnd.0 as isize;
+    if let Ok(mut v) = DONE.lock() {
+        if v.contains(&key) {
+            return;
+        }
+        v.push(key);
+    }
+    unsafe {
+        use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
+        // DWMWA_NCRENDERING_POLICY = 2, DWMNCRP_DISABLED = 1
+        let disabled: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(2),
+            &disabled as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+/// 强制 DWM 把这个窗口的 frame 按「现在」的样式重新生成一遍。
+/// 光把 WS_CAPTION 摘掉不够：DWM 在建窗那一刻就把带标题栏的 frame 缓存下来了，
+/// 之后窗口第一次真正显示时它照缓存摆一遍 —— 用户看到的就是启动时/切换样式时
+/// 屏幕上多出来一条浅色「启动器」标题条。改 1 像素尺寸 + FRAMECHANGED 会让 DWM
+/// 丢掉旧 frame 重算，此时样式里已经没有标题栏，重算出来就是干净的。
+/// 调用时机必须是在窗口「还看不见」的时候（alpha=1 + 区域 1×1），否则会闪。
+pub fn rebuild_frame(hwnd: HWND) {
+    if let Some((x, y, w, hh)) = get_rect(hwnd) {
+        unsafe {
+            use windows::Win32::Graphics::Dwm::DwmFlush;
+            use windows::Win32::Graphics::Gdi::{
+                RedrawWindow, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+            };
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                w + 1,
+                hh,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                w,
+                hh,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
+            let _ = DwmFlush();
+        }
+        trace("REBUILD frame");
+    }
+}
+
 pub fn force_popup_style(hwnd: HWND) {
+    // 只改我们自己的三个顶层窗口：winit 的隐藏「事件目标」窗口没有标题，
+    // 给它加 WS_POPUP 没有意义，还可能影响它自己的消息处理，直接跳过
+    if unsafe { GetWindowTextLengthW(hwnd) } == 0 {
+        return;
+    }
+    no_nc_rendering(hwnd);
     unsafe {
         let st = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let frame = (WS_CAPTION.0
@@ -564,9 +679,19 @@ pub fn force_popup_style(hwnd: HWND) {
             | WS_SYSMENU.0
             | WS_MINIMIZEBOX.0
             | WS_MAXIMIZEBOX.0) as isize;
-        if st & frame != 0 {
-            trace(&format!("STRIPSTYLE old=0x{:08X}", st));
-            SetWindowLongPtrW(hwnd, GWL_STYLE, st & !frame);
+        // 只摘位还不够：只要窗口不是 WS_POPUP，DWM 就会把它当成「带边框的顶层窗口」，
+        // 给它合成一圈细边框，而且建窗那一瞬间的 NC frame（含标题凭条）会被缓存下来，
+        // 之后显示时照缓存摆一遍 —— 用户看到的就是「启动/点一下冒出一条带『启动器』
+        // 字样的浅色条 + 一圈外框」。把窗口真正改成 WS_POPUP，DWM 就不再给它画任何
+        // 非客户区，连缓存里也不会有。
+        let mut want = st & !frame;
+        if want & WS_POPUP.0 as isize == 0 {
+            want &= !(WS_CHILD.0 as isize);
+            want |= WS_POPUP.0 as isize;
+        }
+        if want != st {
+            trace(&format!("STRIPSTYLE old=0x{:08X} new=0x{:08X}", st, want));
+            SetWindowLongPtrW(hwnd, GWL_STYLE, want);
             // 只在真的改了样式位时刷一次非客户区；改完就不再有标题栏可画
             let _ = SetWindowPos(
                 hwnd,
@@ -651,6 +776,14 @@ pub fn set_click_through(hwnd: HWND, on: bool) {
 /// 它把**建窗那一刻**缓存的旧快照摆出来 —— 用户看到的就是一块白色、还带着原生
 /// 「启动器」标题栏的空窗，而且能挂 100 多毫秒才被新帧顶掉。
 /// 分层窗口不一样：alpha 一直是有效属性，窗口每帧都照常被合成，只是整体乘一个
+/// 等 DWM 把当前这轮的合成真正做完（设完 alpha / 摆完窗口后调一次，
+/// 避免「状态已经改了、屏幕还是上一帧」的那一瞬）
+pub fn dwm_flush() {
+    unsafe {
+        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+    }
+}
+
 /// 透明系数。alpha 很小时屏幕上完全看不见（但画面在正常刷新），等画好了把 alpha
 /// 提到 255，屏幕上出现的就是当前这一帧真实内容，不存在旧快照。
 pub fn set_alpha(hwnd: HWND, a: u8) {
