@@ -36,7 +36,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.39";
+const VERSION: &str = "v0.7.40";
 
 /// 上一次窗口自检的时间（毫秒）。空闲时 egui 会睡，用墙钟而不是帧号来算间隔
 static HEAL_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -388,6 +388,10 @@ struct Launcher {
     dock_zoom: Option<(i32, i32)>,
     /// 调试用：假装正在拖边缩放，值是 (dx, dy)，走和真拖一模一样的代码路径
     rz_dbg: Option<(i32, i32)>,
+    /// 调试用：假装正在拖标题栏，值是 (起点时刻, 起点, 终点, 总时长 ms)，
+    /// 坐标全走「虚拟光标」，和真拖共用同一段搬运代码（不动真实光标）
+    sim_drag: Option<(std::time::Instant, (i32, i32), (i32, i32), u128)>,
+    sim_drag_started: bool,
     /// 胶囊条拖动：按住时相对窗口左上角的抓取偏移
     drag_off: Option<(i32, i32)>,
     /// 按下时的鼠标屏幕坐标，用来区分「点一下」和「真的拖」
@@ -708,6 +712,8 @@ impl Launcher {
             settle: 0,
             dock_zoom: None,
             rz_dbg: None,
+            sim_drag: None,
+            sim_drag_started: false,
             drag_off: None,
             drag_from: None,
         sub_row: None,
@@ -1240,6 +1246,52 @@ impl Launcher {
         self.cfg.style == "dock"
     }
 
+    /// 胶囊模式 + 「启动位置」选顶部/底部时，位置由设置锁死（居中贴边），
+    /// 鼠标不能按住空白把它拖走；只有「屏幕居中」「记住上次位置」才允许拖
+    fn dock_pos_locked(&self) -> bool {
+        self.is_dock() && matches!(self.cfg.startpos.as_str(), "top" | "bottom")
+    }
+
+    /// 调试钩子用的「虚拟光标」：拖拽模拟期间按时间插值，None 表示没在模拟
+    fn sim_drag_cursor(&mut self) -> Option<(i32, i32)> {
+        let (t0, a, b, dur) = self.sim_drag?;
+        let el = t0.elapsed().as_millis();
+        if el > dur + 200 {
+            self.sim_drag = None;
+            return None;
+        }
+        let t = (el.min(dur) as f32) / (dur.max(1) as f32);
+        Some((
+            a.0 + ((b.0 - a.0) as f32 * t) as i32,
+            a.1 + ((b.1 - a.1) as f32 * t) as i32,
+        ))
+    }
+
+    /// 胶囊条的左边界。启动位置锁在屏幕顶部/底部时一律「现算」水平居中，
+    /// 不再信 cfg.x —— 图标数量变了、面板被拖过/缩放过都会把 cfg.x 改偏，
+    /// 偏了之后胶囊和把手就不在正中间，看着像「没居中」
+    fn dock_x(&self) -> i32 {
+        let (dw, _) = self.dock_size();
+        if self.dock_pos_locked() {
+            let (wl, _, wr, _) = self.work_area();
+            return ((wl + wr - dw) / 2).clamp(wl, (wr - dw).max(wl));
+        }
+        self.cfg.x
+    }
+
+    /// 胶囊条的上边界，同理：锁定顶部/底部时直接贴工作区那条边
+    fn dock_y(&self) -> i32 {
+        let (_, wt, _, wb) = self.work_area();
+        if self.dock_pos_locked() {
+            return if self.cfg.startpos == "top" {
+                wt
+            } else {
+                wb - DOCK_H
+            };
+        }
+        self.cfg.y
+    }
+
     /// 这个窗口要不要压在最上层：胶囊条（以及它弹出的面板）永远置顶，
     /// 只有整块面板样式才跟随设置里的「窗口置顶」
     fn want_topmost(&self) -> bool {
@@ -1630,10 +1682,14 @@ impl eframe::App for Launcher {
         // 在一帧画到一半时改窗口尺寸，这一帧会按旧缓冲贴图，屏幕上就是四周一圈方框、
         // 胶囊和面板都套进去的花屏（连点时最容易碰到）
         if let Some(v) = self.want_panel.take() {
-            self.dock_panel = v;
-            // 只换「这一帧画什么」，不动窗口大小、不隐藏再显示 ——
-            // 胶囊条窗口常驻「面板 + 胶囊」的叠放尺寸，所以点「田」字既不会抖、
-            // 也不会闪、更不会让 Windows 重算非客户区把原生边框显出来
+            if v && self.is_dock() && self.collapsed == 0 {
+                // 胶囊模式开面板：胶囊让位，按最近那条边收成把手（collapse_to 会顺手
+                // 把 dock_panel 关掉，所以收完再把「面板要开」置回来）
+                self.toggle_collapse();
+                self.dock_panel = true;
+            } else {
+                self.dock_panel = v;
+            }
             self.expanded_at = Some(std::time::Instant::now());
             if v {
                 // 新开的这一次面板：鼠标还没被确认进过面板
@@ -1859,10 +1915,10 @@ impl eframe::App for Launcher {
                 self.cfg.w = w;
                 self.cfg.h = hh;
                 if self.is_dock() {
-                    // 胶囊条弹出的面板：胶囊本体原地不动，面板往上长，中心对齐胶囊
-                    let (dw, _) = self.dock_size();
-                    let px = x.clamp(wl, (wr - w).max(wl));
-                    self.cfg.x = (px + w / 2 - dw / 2).clamp(wl, (wr - dw).max(wl));
+                    // 胶囊条弹出的面板：这块面板有自己的位置（px/py），拖边缩放只改
+                    // 它自己的左上角；胶囊和把手原地不动
+                    self.cfg.px = x.clamp(wl, (wr - w).max(wl));
+                    self.cfg.py = y.clamp(wt, (wb - hh).max(wt));
                 } else {
                     self.cfg.x = x.clamp(wl, (wr - w).max(wl));
                     self.cfg.y = y.clamp(wt, (wb - hh).max(wt));
@@ -2637,25 +2693,62 @@ impl eframe::App for Launcher {
                     if pos.x > tab_end {
                         // 标题栏属于「菜单」这个窗口，但拖动要连胶囊一起搬：
                         // 记一对基准点，之后每帧改 cfg.x/cfg.y
+                        // 胶囊模式下的面板是独立一块（胶囊已收成把手），拖着它只搬面板
                         let (cx, cy) = win::cursor_pos();
-                        self.panel_drag = Some(((cx, cy), (self.cfg.x, self.cfg.y)));
+                        let base = if self.is_dock() {
+                            let (px, py, _, _) = self.panel_target();
+                            (px, py)
+                        } else {
+                            (self.cfg.x, self.cfg.y)
+                        };
+                        self.panel_drag = Some(((cx, cy), base));
                     }
                 }
             }
         }
+        // 调试用 LC_FAKEDRAG="ms,x1,y1,x2,y2"：到点后按「虚拟光标」从 (x1,y1) 拖到
+        // (x2,y2)，走的是和真拖完全一样的那段搬运代码（不动真实光标）
+        if let Ok(v) = std::env::var("LC_FAKEDRAG") {
+            use std::sync::OnceLock;
+            static T0: OnceLock<std::time::Instant> = OnceLock::new();
+            let t0 = *T0.get_or_init(std::time::Instant::now);
+            let p: Vec<i32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+            if p.len() >= 5 && !self.sim_drag_started && t0.elapsed().as_millis() >= p[0] as u128 {
+                self.sim_drag_started = true;
+                let from = (p[1], p[2]);
+                let base = if self.is_dock() {
+                    let (px, py, _, _) = self.panel_target();
+                    (px, py)
+                } else {
+                    (self.cfg.x, self.cfg.y)
+                };
+                self.panel_drag = Some((from, base));
+                self.sim_drag = Some((std::time::Instant::now(), from, (p[3], p[4]), 700));
+                win::trace(&format!(
+                    "DRAG sim start from=({},{}) base=({},{})",
+                    from.0, from.1, base.0, base.1
+                ));
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
         // 标题栏拖动：整组（菜单 + 胶囊 + 把手）一起搬，只改 cfg
         if let Some((from, base)) = self.panel_drag {
-            if win::lbutton_down() {
-                let (cx, cy) = win::cursor_pos();
+            let sim_cur = self.sim_drag_cursor();
+            if sim_cur.is_some() || win::lbutton_down() {
+                let (cx, cy) = sim_cur.unwrap_or_else(win::cursor_pos);
                 let (wl, wt, wr, wb) = self.work_area();
-                let (mw, mh) = if self.is_dock() {
-                    let (dw, _) = self.dock_size();
-                    (dw, DOCK_H)
+                if self.is_dock() {
+                    // 胶囊模式：只搬面板自己，胶囊/把手原地不动
+                    let w = self.cfg.w.max(PANEL_MIN_W);
+                    let h = self.cfg.h.max(RESIZE_MIN_H);
+                    self.cfg.px = (base.0 + cx - from.0).clamp(wl, (wr - w).max(wl));
+                    self.cfg.py = (base.1 + cy - from.1).clamp(wt, (wb - h).max(wt));
                 } else {
-                    (self.cfg.w, self.cfg.h)
-                };
-                self.cfg.x = (base.0 + cx - from.0).clamp(wl, (wr - mw).max(wl));
-                self.cfg.y = (base.1 + cy - from.1).clamp(wt, (wb - mh).max(wt));
+                    let (mw, mh) = (self.cfg.w, self.cfg.h);
+                    self.cfg.x = (base.0 + cx - from.0).clamp(wl, (wr - mw).max(wl));
+                    self.cfg.y = (base.1 + cy - from.1).clamp(wt, (wb - mh).max(wt));
+                }
                 self.win_rect = [(0, 0, 0, 0); 3];
                 self.dirty_at = Some(std::time::Instant::now());
                 ctx.request_repaint();
@@ -3758,7 +3851,9 @@ impl Launcher {
             }
         }
 
-        if self.collapsed != 0 {
+        // 胶囊模式开着面板时，胶囊已经收成把手（collapsed != 0），但「鼠标离开就关面板」
+        // 这套判断还得继续跑，所以不能在这里提前 return
+        if self.collapsed != 0 && !(self.is_dock() && self.dock_panel) {
             // 收起态：真正的悬停判断在把手窗口里做，这里只留一条心跳
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
             return;
@@ -3776,7 +3871,7 @@ impl Launcher {
                 .expanded_at
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or(u128::MAX);
-            let in_caps = self.is_dock() && inside(self.dock_target(), 8);
+            let in_caps = self.is_dock() && !self.dock_panel && inside(self.dock_target(), 8);
             // 面板没显示时（胶囊模式下面板是关着的、或者压根不是胶囊样式），
             // panel_target() 还是会算出一块「面板本该在的位置」。以前不看显示状态就算进去，
             // 结果鼠标从那块空白区域经过也算「还在里面」——胶囊条就死活不收。
@@ -3832,15 +3927,16 @@ impl Launcher {
                 // 「从胶囊旁边擦过」的误触，又不至于迟钝
                 if since.elapsed().as_millis() >= 300 {
                     self.outside_since = None;
-                    if self.cfg.edge_hide {
+                    if self.is_dock() && self.dock_panel {
+                        // 胶囊模式的面板开着：只关面板。胶囊早就收成把手了，
+                        // 关掉之后保持把手状态，不自动弹回展开
+                        self.want_panel = Some(false);
+                    } else if self.cfg.edge_hide {
                         // 菜单开着的时候也要和胶囊一起收：toggle_collapse 一次就把
                         // 「面板开」「胶囊展开」两个状态同时置位（collapse_to 里顺手
                         // 把 dock_panel 关掉），不会再出现「先收菜单、300ms 后再收胶囊」
                         // 那种两段式
                         self.toggle_collapse();
-                    } else if self.is_dock() && self.dock_panel {
-                        // 没开贴边收起：只把面板收成胶囊条
-                        self.want_panel = Some(false);
                     }
                     ctx.request_repaint();
                 }
@@ -3891,13 +3987,19 @@ impl Launcher {
     }
 
     fn panel_shown(&self) -> bool {
-        // 收进把手时（collapsed != 0）菜单一律不显示，两种样式都一样：
-        // 「完整面板」样式以前不看 collapsed，收起来就什么都没了，现在也走把手
-        self.collapsed == 0 && (!self.is_dock() || self.dock_panel)
+        // 胶囊模式：面板开不开只看 dock_panel —— 点开面板时胶囊会收成把手，
+        // collapsed 会变成非 0，这时候面板照样得显示
+        if self.is_dock() {
+            return self.dock_panel;
+        }
+        // 完整面板样式：收起（collapsed != 0）就只剩把手
+        self.collapsed == 0
     }
 
     /// 菜单窗口该在的矩形：宽度永远 = 面板自己的 cfg.w（跟胶囊多长完全无关），
-    /// 水平方向以胶囊中心对齐，垂直方向贴在胶囊上方，留一条 DOCK_GAP 的缝
+    /// 水平方向以胶囊中心对齐；垂直方向贴在胶囊旁边，留一条 DOCK_GAP 的缝。
+    /// 胶囊在下半屏时面板开在它上方，胶囊在上半屏（启动位置选顶部）时开在它下方 ——
+    /// 以前不管胶囊在哪都按「往上」算，y 被夹到屏幕顶，面板顶部就和胶囊糊在一起了
     fn panel_target(&self) -> (i32, i32, i32, i32) {
         let (wl, wt, wr, wb) = self.work_area();
         let w = self.cfg.w.max(PANEL_MIN_W);
@@ -3908,9 +4010,33 @@ impl Launcher {
             return (x, y, w, h);
         }
         let (dw, _) = self.dock_size();
-        let cx = self.cfg.x + dw / 2;
+        let cx = self.dock_x() + dw / 2;
+        // 胶囊模式点开的这块面板：默认屏幕正中，拖过之后就按自己记住的位置摆
+        // （px/py 用 i32::MIN 表示「还没摆过」），位置只受工作区边界约束
+        if self.dock_panel {
+            let (x, y) = if self.cfg.px == i32::MIN || self.cfg.py == i32::MIN {
+                (
+                    ((wl + wr - w) / 2).clamp(wl, (wr - w).max(wl)),
+                    ((wt + wb - h) / 2).clamp(wt, (wb - h).max(wt)),
+                )
+            } else {
+                (
+                    self.cfg.px.clamp(wl, (wr - w).max(wl)),
+                    self.cfg.py.clamp(wt, (wb - h).max(wt)),
+                )
+            };
+            return (x, y, w, h);
+        }
         let x = (cx - w / 2).clamp(wl, (wr - w).max(wl));
-        let y = (self.cfg.y - DOCK_GAP - h).clamp(wt, (wb - h).max(wt));
+        let dy = self.dock_y();
+        let lower = (dy + DOCK_H / 2) >= (wt + wb) / 2;
+        let y = if lower {
+            // 胶囊贴下半屏：面板在胶囊上方，让开那条放名字的弹层（DOCK_POP）
+            (dy - DOCK_GAP - h).clamp(wt, (wb - h).max(wt))
+        } else {
+            // 胶囊贴上半屏：面板放到胶囊下方，同样让开弹层，不能压在胶囊身上
+            (dy + DOCK_H + DOCK_POP + DOCK_GAP).clamp(wt, (wb - h).max(wt))
+        };
         (x, y, w, h)
     }
 
@@ -3919,15 +4045,17 @@ impl Launcher {
     fn dock_target(&self) -> (i32, i32, i32, i32) {
         let (dw, _) = self.dock_size();
         let (_, wt, _, wb) = self.work_area();
-        let lower = (self.cfg.y + DOCK_H / 2) >= (wt + wb) / 2;
-        let y = if lower { self.cfg.y - DOCK_POP } else { self.cfg.y };
-        (self.cfg.x, y, dw, DOCK_POP + DOCK_H)
+        let x = self.dock_x();
+        let dy = self.dock_y();
+        let lower = (dy + DOCK_H / 2) >= (wt + wb) / 2;
+        let y = if lower { dy - DOCK_POP } else { dy };
+        (x, y, dw, DOCK_POP + DOCK_H)
     }
 
     /// 胶囊本体（不含那条放名字的透明带）在屏幕上的矩形
     fn dock_body(&self) -> (i32, i32, i32, i32) {
         let (dw, _) = self.dock_size();
-        (self.cfg.x, self.cfg.y, dw, DOCK_H)
+        (self.dock_x(), self.dock_y(), dw, DOCK_H)
     }
 
     /// 把手窗口该在的矩形：贴最近的那条边，中心和胶囊（完整面板样式时是面板）对齐
@@ -3946,7 +4074,7 @@ impl Launcher {
     fn active_center(&self) -> (i32, i32) {
         if self.is_dock() {
             let (dw, _) = self.dock_size();
-            (self.cfg.x + dw / 2, self.cfg.y + DOCK_H / 2)
+            (self.dock_x() + dw / 2, self.dock_y() + DOCK_H / 2)
         } else {
             let (x, y, w, h) = self.panel_target();
             (x + w / 2, y + h / 2)
@@ -4013,7 +4141,10 @@ impl Launcher {
     /// 展开/收起过渡的推进：指数逼近目标值（开头快、收尾慢），
     /// 比线性匀速「滑一下停住」自然，也不会像一帧切死那样生硬。
     fn tick_anim(&mut self, ctx: &egui::Context) {
-        let target = if self.collapsed != 0 { 0.0 } else { 1.0 };
+        // 胶囊模式点「田」开面板时，胶囊要让位：这里把它当成「收起」，
+        // 让它按同一套 150ms 过渡滑出去，面板关掉再滑回来
+        let dock_yield = self.is_dock() && self.dock_panel;
+        let target = if self.collapsed != 0 || dock_yield { 0.0 } else { 1.0 };
         if (self.open_anim - target).abs() <= 0.001 {
             self.open_anim = target;
         } else {
@@ -4073,7 +4204,9 @@ impl Launcher {
         };
         // 把手：胶囊收起时要露出来；「完整面板」样式收起来也一样要露出来，
         // 否则面板一收就什么都不剩，只能靠托盘图标找回
-        let s = if self.open_anim < 0.98 {
+        // 把手：只有「真收起」时才露；点田字让胶囊让位那会儿不算收起，
+        // 不然面板一开，屏幕边上又冒出条把手
+        let s = if self.collapsed != 0 && self.open_anim < 0.98 {
             Some(self.strip_target())
         } else {
             None
@@ -4309,7 +4442,8 @@ impl Launcher {
         // 2) 该显示的必须真的显示着（区域空 / 被摆成透明 / 尺寸不对 都算没显示）
         let want_panel = self.panel_shown() || self.panel_anim > 0.02;
         let want_strip = self.collapsed != 0 && self.open_anim < 0.98;
-        let want_dock = self.is_dock() && self.open_anim > 0.02;
+        // 面板打开时胶囊整个让位（open_anim 会滑到 0，这里自然跟着不显示）
+        let want_dock = self.is_dock() && self.open_anim > 0.02 && !self.dock_panel;
         let main_h = self.hwnd.unwrap_or(0);
         // (句柄, 槽位, 该显示, 目标矩形, 圆角)
         let mut fix: Vec<(isize, usize, bool, (i32, i32, i32, i32), i32)> = Vec::new();
@@ -4475,7 +4609,9 @@ impl Launcher {
         }
         // 收起那条把手固定纯黑，不跟随深浅主题
         p.rect_filled(bar, CornerRadius::same(3), Color32::BLACK);
-        if hot && self.cfg.edge_hide {
+        // 面板开着的时候把手只是「占位」，鼠标压上去不展开胶囊（否则面板后面
+        // 又冒出一条胶囊来）；面板关掉后才恢复正常悬停展开
+        if hot && self.cfg.edge_hide && !self.dock_panel {
             self.expand();
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -4731,7 +4867,12 @@ impl Launcher {
                 let on_icon = (0..pinned.len()).any(|k| cell_of(k).contains(q));
                 // 按在田字或图标上就不算拖动；只认胶囊本体那一条上的空白
                 let in_band = q.y >= oy - 2.0 && q.y <= oy + ph + 2.0;
-                let blank = !ghot && !on_icon && !grid.contains(q) && !self.dock_panel && in_band;
+                let blank = !ghot
+                    && !on_icon
+                    && !grid.contains(q)
+                    && !self.dock_panel
+                    && !self.dock_pos_locked()
+                    && in_band;
                 if blank {
                     let (cx, cy) = win::cursor_pos();
                     // 抓取点相对「胶囊本体左上角」的偏移（cfg 才是唯一位置来源）
