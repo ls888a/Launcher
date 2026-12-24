@@ -36,7 +36,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.38";
+const VERSION: &str = "v0.7.39";
 
 /// 上一次窗口自检的时间（毫秒）。空闲时 egui 会睡，用墙钟而不是帧号来算间隔
 static HEAL_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3772,16 +3772,20 @@ impl Launcher {
             let inside = |r: (i32, i32, i32, i32), m: i32| {
                 cur.0 >= r.0 - m && cur.0 < r.0 + r.2 + m && cur.1 >= r.1 - m && cur.1 < r.1 + r.3 + m
             };
-            let in_caps = self.is_dock() && inside(self.dock_target(), 8);
-            let in_panel = inside(self.panel_target(), 8);
-            // 把手那一条也算「没离开」：从把手展开时鼠标正好停在这条上（就在面板
-            // 下沿外面几个像素），不算的话会「展开→立刻收→再展开」地抖
-            let in_handle = inside(self.strip_target(), 2);
-            let keep = std::env::var("LC_KEEPOPEN").is_ok();
             let el = self
                 .expanded_at
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or(u128::MAX);
+            let in_caps = self.is_dock() && inside(self.dock_target(), 8);
+            // 面板没显示时（胶囊模式下面板是关着的、或者压根不是胶囊样式），
+            // panel_target() 还是会算出一块「面板本该在的位置」。以前不看显示状态就算进去，
+            // 结果鼠标从那块空白区域经过也算「还在里面」——胶囊条就死活不收。
+            // 只有面板真的画在屏幕上，它的矩形才算「没离开」。
+            let in_panel = self.panel_shown() && inside(self.panel_target(), 8);
+            // 把手那一条也算「没离开」：从把手展开时鼠标正好停在这条上（就在面板
+            // 下沿外面几个像素），不算的话会「展开→立刻收→再展开」地抖
+            let in_handle = inside(self.strip_target(), 2);
+            let keep = std::env::var("LC_KEEPOPEN").is_ok();
             if in_panel || in_caps {
                 self.panel_seen_inside = true;
             }
@@ -3803,6 +3807,25 @@ impl Launcher {
                 || self.submenu.is_some()
                 || keep
                 || std::env::var("LC_PANEL").is_ok();
+            // 调试用：LC_HOVERDBG=1 把「鼠标算不算还在里面」的判定逐项打进 trace，
+            // 只在判定结果变化时打一行，方便查出「为什么不收/为什么乱收」
+            if std::env::var("LC_HOVERDBG").is_ok() {
+                static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+                let key = (in_caps as u64)
+                    | (in_panel as u64) << 1
+                    | (in_handle as u64) << 2
+                    | (cool as u64) << 3
+                    | (busy as u64) << 4
+                    | ((self.outside_since.is_some() as u64) << 5);
+                if LAST.swap(key, std::sync::atomic::Ordering::Relaxed) != key {
+                    let (dx, dy, dw, dh) = self.dock_target();
+                    let (px, py, pw, ph) = self.panel_target();
+                    win::trace(&format!(
+                        "HOVER cur=({},{}) caps={} panel={} handle={} cool={} busy={} shown={} dock=({dx},{dy},{dw},{dh}) panelrect=({px},{py},{pw},{ph})",
+                        cur.0, cur.1, in_caps, in_panel, in_handle, cool, busy, self.panel_shown()
+                    ));
+                }
+            }
             if !in_panel && !in_caps && !in_handle && !cool && !busy {
                 let since = *self.outside_since.get_or_insert(std::time::Instant::now());
                 // 以前是 800ms 连续在外面才收，手感像「等你半秒」；300ms 就够躲开
