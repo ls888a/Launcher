@@ -36,7 +36,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.40";
+const VERSION: &str = "v0.7.41";
 
 /// 上一次窗口自检的时间（毫秒）。空闲时 egui 会睡，用墙钟而不是帧号来算间隔
 static HEAL_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -5101,16 +5101,20 @@ impl Launcher {
             } else {
                 (1.0, 0.0)
             };
+            // 抬起方向永远朝屏幕里面：胶囊贴下半屏时往上抬，贴上半屏（启动位置选顶部）
+            // 时就得往下抬 —— 以前不分上下都往上抬，顶部那排图标会顶到屏幕外去
+            let lift_dir = if glued_bottom { -1.0 } else { 1.0 };
             let irect = Rect::from_center_size(
-                egui::pos2(cell.center().x, cy - 1.0 - lift),
+                egui::pos2(cell.center().x, cy + lift_dir * (1.0 + lift)),
                 egui::vec2(42.0 * scale, 42.0 * scale),
             );
-            // 抬起来的那一个加一层柔和投影，看起来是浮在胶囊上面
+            // 抬起来的那一个加一层柔和投影，看起来是浮在胶囊上面（阴影朝胶囊那侧）
             if f > 0.02 {
                 for k2 in 0..3 {
                     let e = 1.0 + k2 as f32 * 1.6;
                     p.rect_filled(
-                        irect.translate(egui::vec2(0.0, 2.0 + k2 as f32)).expand(e * 0.6),
+                        irect.translate(egui::vec2(0.0, -lift_dir * (2.0 + k2 as f32)))
+                            .expand(e * 0.6),
                         CornerRadius::same((10.0 + e) as u8),
                         Color32::from_rgba_unmultiplied(0, 0, 0, (16.0 * f) as u8),
                     );
@@ -5147,11 +5151,19 @@ impl Launcher {
                 hover_reg = Some({
                     let icx = cell.center().x;
                     let half = (63.0f32).max(tw + 6.0) / 2.0 + 4.0;
-                    let top = cy - 66.0;
-                    Rect::from_min_max(
-                        egui::pos2(icx - half, top),
-                        egui::pos2(icx + half, oy + 30.0),
-                    )
+                    // 图标抬起的方向决定这块「要保留像素」的区域往哪边长：
+                    // 底部胶囊往上抬（区域在上方），顶部胶囊往下抬（区域在下方）
+                    if glued_bottom {
+                        Rect::from_min_max(
+                            egui::pos2(icx - half, cy - 66.0),
+                            egui::pos2(icx + half, oy + 30.0),
+                        )
+                    } else {
+                        Rect::from_min_max(
+                            egui::pos2(icx - half, oy + ph - 30.0),
+                            egui::pos2(icx + half, cy + 66.0),
+                        )
+                    }
                 });
                 let ty = if glued_bottom {
                     (irect.top() - 9.0).max(8.0)
