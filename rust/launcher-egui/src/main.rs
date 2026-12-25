@@ -36,7 +36,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.41";
+const VERSION: &str = "v0.7.42";
 
 /// 上一次窗口自检的时间（毫秒）。空闲时 egui 会睡，用墙钟而不是帧号来算间隔
 static HEAL_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1237,7 +1237,11 @@ impl Launcher {
 
     fn launch_path(&mut self, path: &std::path::Path) {
         win::launch(path);
-        if self.cfg.start_hide && self.collapsed == 0 {
+        // 开了「DockUi 保持」就不因为是启动应用而收起来
+        if self.cfg.start_hide
+            && self.collapsed == 0
+            && !(self.is_dock() && self.cfg.dock_keep)
+        {
             self.toggle_collapse();
         }
     }
@@ -1630,8 +1634,9 @@ impl eframe::App for Launcher {
                 tray::set_visible(self.cfg.tray);
                 tray::set_main(h.0 as usize);
                 tray::start();
-                // 启动就收起：贴着胶囊最近的那条边收起，只留一条把手
-                if self.cfg.edge_hide {
+                // 启动就收起：贴着胶囊最近的那条边收起，只留一条把手。
+                // 开了「DockUi 保持」就不收，一直显示。
+                if self.cfg.edge_hide && !(self.is_dock() && self.cfg.dock_keep) {
                     self.toggle_collapse();
                 }
             }
@@ -1684,8 +1689,11 @@ impl eframe::App for Launcher {
         if let Some(v) = self.want_panel.take() {
             if v && self.is_dock() && self.collapsed == 0 {
                 // 胶囊模式开面板：胶囊让位，按最近那条边收成把手（collapse_to 会顺手
-                // 把 dock_panel 关掉，所以收完再把「面板要开」置回来）
-                self.toggle_collapse();
+                // 把 dock_panel 关掉，所以收完再把「面板要开」置回来）。
+                // 开了「DockUi 保持」就不收，胶囊留在原处、面板照样居中弹出
+                if !self.cfg.dock_keep {
+                    self.toggle_collapse();
+                }
                 self.dock_panel = true;
             } else {
                 self.dock_panel = v;
@@ -3259,6 +3267,17 @@ impl eframe::App for Launcher {
                 false,
             ));
             rows.push((2, "贴边收起".into(), String::new(), self.cfg.edge_hide));
+            // 「DockUi 保持」只在胶囊条样式下有意义：一直显示、鼠标离开也不收。
+            // code 必须 < 10（>=10 会被当成「这一行有子菜单」，序号 = code-10），
+            // 9 是唯一还没被占用的开关位
+            if self.is_dock() {
+                rows.push((
+                    9,
+                    "DockUi 保持".into(),
+                    String::new(),
+                    self.cfg.dock_keep,
+                ));
+            }
             rows.push((3, "置顶".into(), String::new(), self.cfg.topmost));
             rows.push((4, "开机启动".into(), String::new(), self.cfg.autostart));
             rows.push((5, "显示托盘图标".into(), String::new(), self.cfg.tray));
@@ -3605,6 +3624,14 @@ impl eframe::App for Launcher {
                         tray::set_visible(self.cfg.tray);
                     }
                     6 => self.cfg.sys_first = !self.cfg.sys_first,
+                    9 => {
+                        // DockUi 保持：打开就立刻展开胶囊条，并且之后不再自动收；
+                        // 关掉立刻恢复「鼠标离开就收起」的老行为
+                        self.cfg.dock_keep = !self.cfg.dock_keep;
+                        if self.cfg.dock_keep && self.is_dock() {
+                            self.expand();
+                        }
+                    }
                     7 => {
                         self.menu_open = false;
                         self.submenu = None;
@@ -3871,7 +3898,10 @@ impl Launcher {
                 .expanded_at
                 .map(|t| t.elapsed().as_millis())
                 .unwrap_or(u128::MAX);
-            let in_caps = self.is_dock() && !self.dock_panel && inside(self.dock_target(), 8);
+            // 「DockUi 保持」时胶囊在面板开着时也还留在屏幕上，鼠标压在上面不算离开
+            let in_caps = self.is_dock()
+                && (!self.dock_panel || self.cfg.dock_keep)
+                && inside(self.dock_target(), 8);
             // 面板没显示时（胶囊模式下面板是关着的、或者压根不是胶囊样式），
             // panel_target() 还是会算出一块「面板本该在的位置」。以前不看显示状态就算进去，
             // 结果鼠标从那块空白区域经过也算「还在里面」——胶囊条就死活不收。
@@ -3931,11 +3961,12 @@ impl Launcher {
                         // 胶囊模式的面板开着：只关面板。胶囊早就收成把手了，
                         // 关掉之后保持把手状态，不自动弹回展开
                         self.want_panel = Some(false);
-                    } else if self.cfg.edge_hide {
+                    } else if self.cfg.edge_hide && !(self.is_dock() && self.cfg.dock_keep) {
                         // 菜单开着的时候也要和胶囊一起收：toggle_collapse 一次就把
                         // 「面板开」「胶囊展开」两个状态同时置位（collapse_to 里顺手
                         // 把 dock_panel 关掉），不会再出现「先收菜单、300ms 后再收胶囊」
-                        // 那种两段式
+                        // 那种两段式。
+                        // 开了「DockUi 保持」就一直显示，鼠标离开不收。
                         self.toggle_collapse();
                     }
                     ctx.request_repaint();
@@ -4142,8 +4173,9 @@ impl Launcher {
     /// 比线性匀速「滑一下停住」自然，也不会像一帧切死那样生硬。
     fn tick_anim(&mut self, ctx: &egui::Context) {
         // 胶囊模式点「田」开面板时，胶囊要让位：这里把它当成「收起」，
-        // 让它按同一套 150ms 过渡滑出去，面板关掉再滑回来
-        let dock_yield = self.is_dock() && self.dock_panel;
+        // 让它按同一套 150ms 过渡滑出去，面板关掉再滑回来。
+        // 开了「DockUi 保持」就不让位，胶囊一直留着（面板居中弹出，不压它）
+        let dock_yield = self.is_dock() && self.dock_panel && !self.cfg.dock_keep;
         let target = if self.collapsed != 0 || dock_yield { 0.0 } else { 1.0 };
         if (self.open_anim - target).abs() <= 0.001 {
             self.open_anim = target;
@@ -4442,8 +4474,11 @@ impl Launcher {
         // 2) 该显示的必须真的显示着（区域空 / 被摆成透明 / 尺寸不对 都算没显示）
         let want_panel = self.panel_shown() || self.panel_anim > 0.02;
         let want_strip = self.collapsed != 0 && self.open_anim < 0.98;
-        // 面板打开时胶囊整个让位（open_anim 会滑到 0，这里自然跟着不显示）
-        let want_dock = self.is_dock() && self.open_anim > 0.02 && !self.dock_panel;
+        // 面板打开时胶囊整个让位（open_anim 会滑到 0，这里自然跟着不显示）；
+        // 开了「DockUi 保持」胶囊不让位，面板开着时它照样摆在自己位置上
+        let want_dock = self.is_dock()
+            && self.open_anim > 0.02
+            && (!self.dock_panel || self.cfg.dock_keep);
         let main_h = self.hwnd.unwrap_or(0);
         // (句柄, 槽位, 该显示, 目标矩形, 圆角)
         let mut fix: Vec<(isize, usize, bool, (i32, i32, i32, i32), i32)> = Vec::new();
@@ -4652,7 +4687,7 @@ impl Launcher {
         let sw = w;
         // 面板正开在胶囊上面时，上面那一片是面板内容，图标抬起来会糊到面板上，
         // 这种状态只做高亮；面板收起时上面那片是透明的，图标照旧顶出去、名字浮在头顶
-        let can_lift = !(self.is_dock() && self.dock_panel);
+        let can_lift = !(self.is_dock() && self.dock_panel && !self.cfg.dock_keep);
         let _ = y0;
         let sx0 = ((w - sw) * 0.5).max(0.0);
         // 四边小圆角（以前是 ph/2 的大圆头）

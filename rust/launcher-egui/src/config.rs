@@ -39,6 +39,8 @@ pub struct Config {
     pub grows: i32,
     /// 胶囊条里固定的应用名（最多 5 个，按顺序从左到右）
     pub pins: Vec<String>,
+    /// DockUi 保持：胶囊条一直显示，鼠标离开也不自动收成把手
+    pub dock_keep: bool,
     /// 胶囊条弹出的那块面板自己的位置（左上角）。i32::MIN = 还没摆过，开面板时居中
     pub px: i32,
     pub py: i32,
@@ -68,6 +70,7 @@ impl Default for Config {
             gcols: 0,
             grows: 0,
             pins: Vec::new(),
+            dock_keep: false,
             px: i32::MIN,
             py: i32::MIN,
         }
@@ -164,6 +167,7 @@ impl Config {
                         c.py = n as i32
                     }
                 }
+                "dockkeep" => c.dock_keep = v == "1" || v == "true",
                 "pins" => {
                     // 以前这里写死 .take(5)：胶囊条最多只能存 5 个图标，
                     // 第 6 个开始「这次能用、下次启动就没了」——用户加一堆图标时分不清是自己没加上
@@ -198,7 +202,7 @@ impl Config {
              glass={:.2}\nview={}\nviewsys={}\nicon={}\ntheme={}\nclick={}\n\
              topmost={}\nedgehide={}\nautostart={}\nstarthide={}\n\
              startpos={}\nsysfirst={}\ntray={}\nstyle={}\ngcols={}\ngrows={}\n\
-             px={}\npy={}\npins={}\n",
+             px={}\npy={}\ndockkeep={}\npins={}\n",
             self.x,
             self.y,
             self.w,
@@ -221,6 +225,7 @@ impl Config {
             self.grows,
             self.px,
             self.py,
+            self.dock_keep as u8,
             self.pins.join(",")
         );
         let _ = std::fs::write(cfg_path(), text);
