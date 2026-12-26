@@ -36,7 +36,7 @@ const HEAD_BTN: f32 = 30.0;
 const PAD: f32 = 18.0;
 const BTN: f32 = 34.0;
 const GAP: f32 = 6.0;
-const VERSION: &str = "v0.7.42";
+const VERSION: &str = "v0.7.43";
 
 /// 上一次窗口自检的时间（毫秒）。空闲时 egui 会睡，用墙钟而不是帧号来算间隔
 static HEAL_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -122,7 +122,45 @@ const DOCK_GAP: i32 = 6;
 /// 三个 UI 各自一个窗口：菜单 = 主窗口，胶囊 = LC-Capsule，把手 = LC-Handle
 const T_DOCK: &str = "LC-Capsule";
 const T_STRIP: &str = "LC-Handle";
-const APPS_DIR: &str = r"F:\工具\Launcher\Apps";
+/// Apps 目录：**exe 同目录的 Apps**（免安装、跟着程序走，拷走整个文件夹就能带走）。
+/// 配置文件和更新缓存仍在 `%LOCALAPPDATA%\Launcher`，只有快捷方式目录贴着 exe。
+/// 万一之前被放到过用户数据目录（v0.7.42 试过一版），启动时自动搬回来：
+/// 同一个盘是瞬间改名，跨盘就退化成复制+删除。
+fn apps_dir() -> std::path::PathBuf {
+    let new = match config::exe_dir() {
+        Some(d) => d.join("Apps"),
+        None => config::data_dir().join("Apps"),
+    };
+    if !new.is_dir() {
+        let legacy = config::data_dir().join("Apps");
+        if legacy.is_dir() {
+            move_dir(&legacy, &new);
+        }
+    }
+    let _ = std::fs::create_dir_all(&new);
+    new
+}
+
+/// 搬目录：先试改名（同盘瞬间完成），失败再逐个复制后删源
+fn move_dir(from: &std::path::Path, to: &std::path::Path) {
+    if std::fs::rename(from, to).is_ok() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(to);
+    let Ok(rd) = std::fs::read_dir(from) else {
+        return;
+    };
+    for it in rd.flatten() {
+        let src = it.path();
+        let dst = to.join(it.file_name());
+        if src.is_dir() {
+            move_dir(&src, &dst);
+        } else if std::fs::copy(&src, &dst).is_ok() {
+            let _ = std::fs::remove_file(&src);
+        }
+    }
+    let _ = std::fs::remove_dir(from);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -619,9 +657,110 @@ fn entry_of(it: apps::Item) -> Entry {
     }
 }
 
+/// 「我的」页里加一条快捷方式（系统页右键 →「添加到我的」）。
+/// .lnk / .url 直接复制过去；exe、UWP(`shell:AppsFolder\AUMID`) 现写一个 .lnk。
+/// 目标目录是用户数据目录里的 Apps，不碰程序目录。
+fn add_to_mine(e: &Entry) -> Result<String, String> {
+    let dir = apps_dir();
+    std::fs::create_dir_all(&dir).map_err(|_| "建 Apps 目录失败".to_string())?;
+    let raw = e.path.to_string_lossy().to_string();
+
+    // UWP / MSIX：快捷方式指向 explorer.exe，参数是 shell:AppsFolder\<AUMID>
+    if raw.starts_with("shell:AppsFolder\\") {
+        let dest = dir.join(format!("{}.lnk", e.name));
+        if dest.is_file() {
+            return Err(format!("已经在我的里：{}", e.name));
+        }
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let root = PathBuf::from(&sysroot);
+        let explorer = root.join("explorer.exe");
+        return if make_lnk(&dest, &explorer, &raw, &root) {
+            Ok(format!("已添加到我的：{}", e.name))
+        } else {
+            Err(format!("添加失败：{}", e.name))
+        };
+    }
+
+    let ext = e
+        .path
+        .extension()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // 快捷方式 / 网址：原样复制（保留图标、参数、工作目录）
+    if ext == "lnk" || ext == "url" {
+        let fname = e
+            .path
+            .file_name()
+            .map(|s| s.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from(format!("{}.lnk", e.name)));
+        let dest = dir.join(fname);
+        if dest.is_file() {
+            return Err(format!("已经在我的里：{}", e.name));
+        }
+        return match std::fs::copy(&e.path, &dest) {
+            Ok(_) => Ok(format!("已添加到我的：{}", e.name)),
+            Err(_) => Err(format!("添加失败：{}", e.name)),
+        };
+    }
+
+    // exe 之类：写一个指向它的快捷方式，工作目录设成它自己所在的目录
+    let dest = dir.join(format!("{}.lnk", e.name));
+    if dest.is_file() {
+        return Err(format!("已经在我的里：{}", e.name));
+    }
+    let wd = e
+        .path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| dir.clone());
+    if make_lnk(&dest, &e.path, "", &wd) {
+        Ok(format!("已添加到我的：{}", e.name))
+    } else {
+        Err(format!("添加失败：{}", e.name))
+    }
+}
+
+/// 写一个 .lnk（拖不动就返回 false）
+fn make_lnk(lnk: &std::path::Path, target: &std::path::Path, args: &str, wd: &std::path::Path) -> bool {
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    let wide = |p: &std::path::Path| -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = match CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER) {
+            Ok(l) => l,
+            Err(_) => return false,
+        };
+        let tw = wide(target);
+        if link.SetPath(PCWSTR(tw.as_ptr())).is_err() {
+            return false;
+        }
+        if !args.is_empty() {
+            let aw: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+            let _ = link.SetArguments(PCWSTR(aw.as_ptr()));
+        }
+        let dw = wide(wd);
+        let _ = link.SetWorkingDirectory(PCWSTR(dw.as_ptr()));
+        let pf: IPersistFile = match link.cast() {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        let lw = wide(lnk);
+        pf.Save(PCWSTR(lw.as_ptr()), true).is_ok()
+    }
+}
+
 fn scan_mine() -> Vec<Entry> {
     let groups: Vec<String> = apps::DEFAULT_GROUPS.iter().map(|s| s.to_string()).collect();
-    apps::scan(&PathBuf::from(APPS_DIR), &groups)
+    apps::scan(&apps_dir(), &groups)
         .into_iter()
         .map(entry_of)
         .collect()
@@ -1599,6 +1738,20 @@ impl eframe::App for Launcher {
             }
         }
 
+        // 调试用：LC_CTX=<序号> 直接把图标的右键菜单弹出来（不用真鼠标右键），
+        // 用来截图核对菜单项有没有多/少、有没有错行
+        if let Ok(v) = std::env::var("LC_CTX") {
+            if let Ok(i) = v.trim().parse::<usize>() {
+                if self.ctx.is_none() {
+                    self.ctx = Some(CtxState {
+                        idx: i,
+                        pos: egui::pos2(self.size[0] * 0.5, self.size[1] * 0.45),
+                    });
+                }
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
         if self.hwnd.is_none() {
             // 启动先按「启动位置」摆好：面板模式切成胶囊模式之后存下来的面板坐标
             // 会被当成胶囊坐标用，胶囊就悬在画面中间、把手算到屏幕顶上去
@@ -1708,6 +1861,33 @@ impl eframe::App for Launcher {
         if self.settle > 0 {
             self.settle -= 1;
             ctx.request_repaint();
+        }
+
+        // 调试用：LC_ADDMINE="<路径>" 走一次「右键 → 添加到我的」的同一段逻辑，
+        // 结果写进 LC_ADDMINE_LOG（用来在不动真实鼠标的情况下验证快捷方式写没写对）
+        if let Ok(v) = std::env::var("LC_ADDMINE") {
+            use std::sync::OnceLock;
+            static DONE: OnceLock<bool> = OnceLock::new();
+            if DONE.get().is_none() {
+                DONE.set(true).ok();
+                let p = std::path::PathBuf::from(v.trim());
+                let name = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "未命名".to_string());
+                let e = Entry {
+                    name,
+                    path: p,
+                    group: String::new(),
+                    tex: None,
+                    tried: false,
+                };
+                let msg = add_to_mine(&e);
+                self.mine = scan_mine();
+                if let Ok(lp) = std::env::var("LC_ADDMINE_LOG") {
+                    let _ = std::fs::write(lp, format!("{:?}\n", msg));
+                }
+            }
         }
 
         // 调试用：LC_CLICK=500,1500,2500 在这些毫秒点各「点一次田字」，
@@ -2454,7 +2634,11 @@ impl eframe::App for Launcher {
             );
         }
         if fd.clicked() && !blocked {
-            win::launch(&PathBuf::from(APPS_DIR));
+            // 目录可能还没建（用户目录里第一次用）：Open 前先建出来，
+            // 建在用户数据目录，不会污染程序目录
+            let d = apps_dir();
+            let _ = std::fs::create_dir_all(&d);
+            win::launch(&d);
         }
 
         // ⋯ 菜单
@@ -3690,6 +3874,10 @@ impl eframe::App for Launcher {
                 (3, "打开所在位置".to_string(), false),
                 (4, "多选添加到胶囊…".to_string(), false),
             ];
+            // 系统页的条目不在「我的」里：给一条「添加到我的」把它收进 Apps 目录
+            if self.page == 1 {
+                items.insert(2, (6, "添加到我的".to_string(), false));
+            }
             if !self.sel.is_empty() {
                 items.insert(
                     0,
@@ -3714,6 +3902,15 @@ impl eframe::App for Launcher {
                 StrokeKind::Inside,
             );
             let mut act: Option<u16> = None;
+            // 调试用：LC_CTXDUMP=<文件> 把右键菜单的条目和顺序写出来，
+            // 不用截屏就能核对菜单项（配合 LC_CTX / LC_PAGE）
+            if let Ok(dp) = std::env::var("LC_CTXDUMP") {
+                let text: String = items
+                    .iter()
+                    .map(|(c, l, d)| format!("{} {} {}\n", c, if *d { "off" } else { "on" }, l))
+                    .collect();
+                let _ = std::fs::write(dp, format!("page={}\n{}", self.page, text));
+            }
             for (k, (code, label, disabled)) in items.iter().enumerate() {
                 let r = Rect::from_min_size(
                     egui::pos2(mrect.left() + 5.0, mrect.top() + 6.0 + k as f32 * 30.0),
@@ -3764,6 +3961,17 @@ impl eframe::App for Launcher {
                         ));
                     }
                     5 => self.add_selected_to_capsule(),
+                    6 => {
+                        // 添加到我的：写快捷方式进 Apps 目录，然后把「我的」页的列表刷一遍
+                        let msg = match add_to_mine(&l[idx]) {
+                            Ok(m) => {
+                                self.mine = scan_mine();
+                                m
+                            }
+                            Err(m) => m,
+                        };
+                        self.toast = Some((msg, std::time::Instant::now()));
+                    }
                     _ => {}
                 }
                 self.ctx = None;

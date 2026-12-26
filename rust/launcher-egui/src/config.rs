@@ -1,4 +1,5 @@
-//! 配置读写：exe 同级的 panel-egui.cfg（key=value），不碰 C# 版的 panel.cfg。
+//! 配置读写：`%LOCALAPPDATA%\Launcher\panel-egui.cfg`（key=value），
+//! 不碰 C# 版的 panel.cfg；程序目录（exe 旁边）不留文件。
 
 use std::path::PathBuf;
 
@@ -77,11 +78,61 @@ impl Default for Config {
     }
 }
 
+/// exe 所在目录（配置搬走后只剩程序本身，不再往里写东西）
+pub fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
+}
+
+/// 用户数据目录：`%LOCALAPPDATA%\Launcher`。
+/// 配置、更新缓存、Apps 目录都放这儿 —— 程序目录（exe 旁边）保持干净，
+/// 免安装程序放在任何位置都不会在它旁边生成文件。
+/// 调试可以用 `LC_DATA=<目录>` 覆盖，免得测试把真实配置改花。
+pub fn data_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("LC_DATA") {
+        let p = PathBuf::from(v.trim());
+        if !p.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(&p);
+            return p;
+        }
+    }
+    let base = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("APPDATA").ok().map(PathBuf::from));
+    let d = match base {
+        Some(b) => b.join("Launcher"),
+        None => return exe_dir().unwrap_or_else(|| PathBuf::from(".")),
+    };
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// 老版本把配置写在 exe 旁边：首次运行时搬一份到用户目录，并把 exe 旁边那份删掉
+/// （它是程序自己生成的，不是用户的文件）。
+fn migrate_from_exe_dir(name: &str, dest: &PathBuf) -> bool {
+    if dest.is_file() {
+        return true;
+    }
+    let Some(old) = exe_dir().map(|d| d.join(name)) else {
+        return false;
+    };
+    if !old.is_file() {
+        return false;
+    }
+    if std::fs::copy(&old, dest).is_err() {
+        return false;
+    }
+    let _ = std::fs::remove_file(&old);
+    true
+}
+
 pub fn cfg_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    exe.parent()
-        .map(|p| p.join("panel-egui.cfg"))
-        .unwrap_or_else(|| PathBuf::from("panel-egui.cfg"))
+    let p = data_dir().join("panel-egui.cfg");
+    migrate_from_exe_dir("panel-egui.cfg", &p);
+    p
 }
 
 impl Config {

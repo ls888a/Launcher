@@ -265,10 +265,17 @@ fn now_secs() -> u64 {
 }
 
 fn cache_path() -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
-    exe.parent()
-        .map(|p| p.join("update-cache.txt"))
-        .unwrap_or_else(|| PathBuf::from("update-cache.txt"))
+    // 放用户数据目录，别在程序目录（exe 旁边）生文件；
+    // 老版本写在 exe 旁边的 update-cache.txt 自动搬一次
+    let p = crate::config::data_dir().join("update-cache.txt");
+    if !p.is_file() {
+        if let Some(old) = crate::config::exe_dir().map(|d| d.join("update-cache.txt")) {
+            if old.is_file() && std::fs::copy(&old, &p).is_ok() {
+                let _ = std::fs::remove_file(&old);
+            }
+        }
+    }
+    p
 }
 
 fn cache_read() -> Option<(String, u64, u64)> {
